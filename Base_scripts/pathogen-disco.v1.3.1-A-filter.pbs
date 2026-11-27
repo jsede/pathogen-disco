@@ -1,0 +1,295 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-A-filter
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l jobfs=500GB
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## ---------------------------------------------------------
+##               DYNAMIC RESOURCE ALLOCATION
+## ---------------------------------------------------------
+## Threads: 2/3 to Bowtie2, 1/3 to Samtools
+bt_threads=$(( t * 2 / 3 ))
+st_threads=$(( t - bt_threads ))
+
+## Samtools Memory (per thread): 50% of total RAM divided by sort threads
+st_mem=$(( (m / 2) / st_threads ))
+
+## BBTools Memory: Total RAM minus 20GB OS safety buffer
+pileup_mem=$(( m - 20 ))
+
+echo "Hardware Configured: Total CPUs=${t}, Total RAM=${m}G"
+echo "Allocated: Bowtie2=${bt_threads} CPUs | Samtools=${st_threads} CPUs (${st_mem}G buffer per thread)"
+echo "Allocated: BBTools JVM Heap=${pileup_mem}G"
+## ---------------------------------------------------------
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directory for any programs needing temp write space
+mkdir -p "${prj}/cache"
+
+## Prepare directory for all reports
+mkdir -p "${prj}/reports"
+
+while IFS= read -r i; do
+    ## Generate an inital read count and file summarising filtering read retention that can be appended at each step
+    seqtk fqchk "${prj}/reads/${i}_1.fastq.gz" | \
+    awk '$1=="1" {print "initial-reads=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+done < "${prj}/IDs.list"
+
+## Prepare cache directory for qc trimming
+mkdir -p "${prj}/cache/qc_filter"
+
+while IFS= read -r i; do
+    ## Trim adapters, low quality, short and duplicate sequences using fastp
+    fastp --thread "${t}" --detect_adapter_for_pe --qualified_quality_phred 15 --unqualified_percent_limit 25 --length_required 50 --dedup \
+        --in1 "${prj}/reads/${i}_1.fastq.gz" \
+        --in2 "${prj}/reads/${i}_2.fastq.gz" \
+        --out1 "${prj}/cache/qc_filter/${i}_trimmed_1.fastq" \
+        --out2 "${prj}/cache/qc_filter/${i}_trimmed_2.fastq" \
+        --html "${prj}/reports/${i}.trimming-report.html" \
+        --json "${prj}/reports/${i}.trimming-report.json"
+    ## Append updated read count following qc trimming
+    seqtk fqchk "${prj}/cache/qc_filter/${i}_trimmed_1.fastq" | \
+    awk '$1=="1" {print "qc-reads=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## low-complexity sequences with dust algorithm in prinseq++ (threads for prinseq++ manually set at 4)
+    prinseq++ -threads 4 -lc_dust 0.5 \
+        -fastq "${prj}/cache/qc_filter/${i}_trimmed_1.fastq" \
+        -fastq2 "${prj}/cache/qc_filter/${i}_trimmed_2.fastq" \
+        -out_good "${prj}/cache/qc_filter/${i}_trimmed_complex_1.fastq" \
+        -out_good2 "${prj}/cache/qc_filter/${i}_trimmed_complex_2.fastq" \
+        -out_bad /dev/null -out_bad2 /dev/null \
+        -out_single /dev/null -out_single2 /dev/null
+    ## Append updated read count following complexity filtering
+    seqtk fqchk "${prj}/cache/qc_filter/${i}_trimmed_complex_1.fastq" | \
+    awk '$1=="1" {print "complex-reads=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+done < "${prj}/IDs.list"
+
+## Prepare cache directory for rRNA filtering (caching moved to jobfs)
+mkdir -p "${prj}/cache/sortmerna"
+
+while IFS= read -r i; do
+    ## Sort paired trimmed and complex reads by rRNA using NVMe jobfs
+    mkdir -p "$PBS_JOBFS/${i}_sortmerna"
+    sortmerna --threads "${t}" --fastx --paired_in --out2 --num_alignments 1 \
+        --workdir "$PBS_JOBFS/${i}_sortmerna" \
+        --ref "${db}/sortmerna/rfam-5.8s-database-id98.fasta" \
+        --ref "${db}/sortmerna/rfam-5s-database-id98.fasta" \
+        --ref "${db}/sortmerna/silva-arc-16s-id95.fasta" \
+        --ref "${db}/sortmerna/silva-arc-23s-id98.fasta" \
+        --ref "${db}/sortmerna/silva-bac-16s-id90.fasta" \
+        --ref "${db}/sortmerna/silva-bac-23s-id98.fasta" \
+        --ref "${db}/sortmerna/silva-euk-18s-id95.fasta" \
+        --ref "${db}/sortmerna/silva-euk-28s-id98.fasta" \
+        --reads "${prj}/cache/qc_filter/${i}_trimmed_complex_1.fastq" \
+        --reads "${prj}/cache/qc_filter/${i}_trimmed_complex_2.fastq" \
+        --aligned "$PBS_JOBFS/${i}_trimmed_complex_rRNA" \
+        --other "$PBS_JOBFS/${i}_trimmed_complex_nonrRNA"
+    ## Append updated read count following rRNA filtering
+    seqtk fqchk "$PBS_JOBFS/${i}_trimmed_complex_nonrRNA_fwd.fq" | \
+    awk '$1=="1" {print "nonrRNA-reads=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+    ## Move rRNA log into reports folder
+    mv "$PBS_JOBFS/${i}_trimmed_complex_rRNA.log" "${prj}/reports/${i}.rRNA-report.log"
+    ## Compress the fastq files directly from jobfs back to the permanent Lustre reads folder
+    pigz -c -p "${t}" "$PBS_JOBFS/${i}_trimmed_complex_rRNA_fwd.fq" > "${prj}/reads/${i}_trimmed_complex_rRNA_1.fastq.gz"
+    pigz -c -p "${t}" "$PBS_JOBFS/${i}_trimmed_complex_rRNA_rev.fq" > "${prj}/reads/${i}_trimmed_complex_rRNA_2.fastq.gz"
+    pigz -c -p "${t}" "$PBS_JOBFS/${i}_trimmed_complex_nonrRNA_fwd.fq" > "${prj}/reads/${i}_trimmed_complex_nonrRNA_1.fastq.gz"
+    pigz -c -p "${t}" "$PBS_JOBFS/${i}_trimmed_complex_nonrRNA_rev.fq" > "${prj}/reads/${i}_trimmed_complex_nonrRNA_2.fastq.gz"
+    ## Instantly wipe the local NVMe jobfs for this specific sample
+    rm -rf "$PBS_JOBFS/${i}_sortmerna"
+    rm "$PBS_JOBFS"/${i}_trimmed_complex_*.fq
+done < "${prj}/IDs.list"
+
+## Clear cache to reduce storage footprint (comment if keeping intermediate files is required)
+rm -r "${prj}/cache/qc_filter"
+rm -r "${prj}/cache/sortmerna"
+
+## Prepare directories for kraken2
+mkdir -p "${prj}/kraken2"
+mkdir -p "${prj}/cache/kraken2"
+
+while IFS= read -r i; do
+    ## Annotate rRNA reads against SILVA 16S database using kraken2
+    kraken2 --db "${db}/kraken2/16S_SILVA138_db" --threads "${t}" \
+        --report "${prj}/kraken2/${i}.filtered.rRNA.kraken2.report" --use-mpa-style \
+        --output "${prj}/cache/kraken2/${i}.filtered.rRNA.kraken2.output" \
+        --gzip-compressed \
+        --paired "${prj}/reads/${i}_trimmed_complex_rRNA_1.fastq.gz" "${prj}/reads/${i}_trimmed_complex_rRNA_2.fastq.gz"
+    ## Generate a krona plot for rRNA kraken analysis
+    cut -f2,3 "${prj}/cache/kraken2/${i}.filtered.rRNA.kraken2.output" > "${prj}/cache/kraken2/${i}.filtered.rRNA.krona.input"
+    ktImportTaxonomy "${prj}/cache/kraken2/${i}.filtered.rRNA.krona.input" \
+        -o "${prj}/kraken2/${i}.filtered.rRNA.kraken2.krona.html" \
+        -tax "${db}/krona/taxonomy_20251010"
+done < "${prj}/IDs.list"
+
+## Safely remove any stray Krona resource folders
+shopt -s nullglob
+for f in "${prj}"/kraken2/*.krona.html.files; do
+    echo "Deleting leftover Krona folder: $f"
+    rm -rf "$f"
+done
+shopt -u nullglob
+
+while IFS= read -r i; do
+    ## Annotate nonrRNA reads against plusPF database using kraken2
+    kraken2 --db "${db}/kraken2/pluspf_20240319" --threads "${t}" \
+        --report "${prj}/kraken2/${i}.filtered.nonrRNA.kraken2.report" --use-mpa-style \
+        --output "${prj}/cache/kraken2/${i}.filtered.nonrRNA.kraken2.output" \
+        --gzip-compressed \
+        --paired "${prj}/reads/${i}_trimmed_complex_nonrRNA_1.fastq.gz" "${prj}/reads/${i}_trimmed_complex_nonrRNA_2.fastq.gz"
+    ## Generate a krona plot for non-rRNA kraken analysis
+    cut -f2,3 "${prj}/cache/kraken2/${i}.filtered.nonrRNA.kraken2.output" > "${prj}/cache/kraken2/${i}.filtered.nonrRNA.krona.input"
+    ktImportTaxonomy "${prj}/cache/kraken2/${i}.filtered.nonrRNA.krona.input" \
+        -o "${prj}/kraken2/${i}.filtered.nonrRNA.kraken2.krona.html" \
+        -tax "${db}/krona/taxonomy_20251010"
+done < "${prj}/IDs.list"
+
+## Remove any stray Krona resource folders safely
+shopt -s nullglob
+for f in "${prj}"/kraken2/*.krona.html.files; do
+    echo "Deleting leftover Krona folder: $f"
+    rm -rf "$f"
+done
+shopt -u nullglob
+
+## Clear cache to reduce storage footprint (comment if keeping intermediate files is required)
+rm -r "${prj}/cache/kraken2"
+
+## Prepare directories for metacoxi
+mkdir -p "${prj}/metacoxi"
+mkdir -p "${prj}/cache/metacoxi"
+
+while IFS= read -r i; do
+    ## Map nonrRNA reads to MetaCOXI database
+    bowtie2 -x "${db}/bowtie2/metacoxi/MetaCOXI" \
+        --end-to-end --no-mixed --no-discordant -q \
+        -p "${bt_threads}" \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_2.fastq.gz" | \
+    samtools sort -@ "${st_threads}" -m "${st_mem}G" -T "${prj}/cache/metacoxi/${i}_tmp" -o "${prj}/cache/metacoxi/${i}_metacoxi_mapped.bam" -
+    ## Generate coverage stats from the sorted BAM
+    pileup.sh -Xmx"${pileup_mem}g" t="${t}" \
+        in="${prj}/cache/metacoxi/${i}_metacoxi_mapped.bam" \
+        out="${prj}/cache/metacoxi/${i}_metacoxi_coverage.txt"
+    ## Extract non-zero coverage regions using AWK
+    awk -F'\t' 'NR==1 || $2>0 { OFS="\t"; print $0 }' \
+        "${prj}/cache/metacoxi/${i}_metacoxi_coverage.txt" > "${prj}/metacoxi/${i}_metacoxi_coverage.any.txt"
+    ## Instantly wipe the heavy cache files for this specific sample
+    rm "${prj}/cache/metacoxi/${i}_metacoxi_mapped.bam" \
+       "${prj}/cache/metacoxi/${i}_metacoxi_coverage.txt"
+done < "${prj}/IDs.list"
+
+## Prepare filtered tables (reads mapped >0, percent coverage >5 and covered bases >50 - loose settings)
+while IFS= read -r i; do
+    awk -F$'\t' '{OFS=FS}{if($7>0)print}' "${prj}/metacoxi/${i}_metacoxi_coverage.any.txt" | \
+    awk -F$'\t' '{OFS=FS}{if($5>5)print}' | \
+    awk -F$'\t' '{OFS=FS}{if($6>50)print}' | \
+    sort -t$'\t' -g -k2,2 > "${prj}/metacoxi/${i}_metacoxi_coverage.filtered.txt"
+done < "${prj}/IDs.list"
+
+## Merge filtered tables with metadata
+mapping_id_col=1
+metadata_id_col=1
+while IFS= read -r i; do
+    awk -v map_col="$mapping_id_col" -v meta_col="$metadata_id_col" '
+       BEGIN { FS = OFS = "\t" }
+       FNR==NR { metadata[$meta_col] = $0; next }  # Load metadata table into memory
+       FNR!=NR {                                   # Process mapping results
+           id = $map_col;
+           if (id in metadata) {
+               print $0, metadata[id];             # Combine rows
+           }
+       }
+    '   "${db}/bowtie2/metacoxi/MetaCOXI_Taxonomy_Metadata.tsv" "${prj}/metacoxi/${i}_metacoxi_coverage.filtered.txt" | \
+    cat "${db}/scripts/title.metacoxi.txt" - > "${prj}/metacoxi/${i}_metacoxi_coverage.filtered.processed.txt"
+done < "${prj}/IDs.list"
+
+## Change into metacoxi folder
+cd "${prj}/metacoxi"
+
+while IFS= read -r i; do
+    ## Select species and abundance columns
+    awk -F$'\t' '{OFS=FS}{print $26, $2}' \
+        "${prj}/metacoxi/${i}_metacoxi_coverage.filtered.processed.txt" > \
+        "${prj}/metacoxi/${i}_metacoxi_species.abundance.txt"
+    ## Sum abundance values so species are unique
+    bash "${db}/scripts/metacoxi.sum.sh" "${prj}/metacoxi/${i}_metacoxi_species.abundance.txt"
+    mv "${prj}/metacoxi/${i}_metacoxi_species.abundance.txt_summed.tsv" "${prj}/reports/${i}.metacoxi-summary.tsv"
+    ## Plot data with python3
+    python3 "${db}/scripts/metacoxi.plot.py" "${prj}/reports/${i}.metacoxi-summary.tsv"
+done < "${prj}/IDs.list"
+
+## Back to project folder
+cd "${prj}"
+
+## Clear cache to reduce storage footprint (comment if keeping intermediate files is required)
+rm -r "${prj}/cache/metacoxi"
+
+## Prepare cache directory for host filtering
+mkdir -p "${prj}/cache/remove_host"
+
+while IFS= read -r i; do
+    ## Map filtered nonrRNA reads to host genome with bowtie2
+    bowtie2 -p "${bt_threads}" -x "${db2}/bowtie2/${host}/${host}" \
+        --very-sensitive-local -q \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_2.fastq.gz" | \
+    samtools sort -@ "${st_threads}" -m "${st_mem}G" -T "${prj}/cache/remove_host/${i}_tmp" -o "${prj}/cache/remove_host/${i}_host_mapped.bam" -
+    ## Generate coverage stats from the sorted BAM
+    pileup.sh -Xmx"${pileup_mem}g" t="${t}" \
+        in="${prj}/cache/remove_host/${i}_host_mapped.bam" \
+        out="${prj}/reports/${i}.host-mapping-report.log"
+    ## Extract and gz compress the unmapped reads with samtools
+    samtools fastq -n -f 13 -F 256 -@ "${t}" \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_2.fastq.gz" \
+        -s /dev/null -0 /dev/null \
+        "${prj}/cache/remove_host/${i}_host_mapped.bam"
+    ## Append updated read count following host removal
+    seqtk fqchk "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_1.fastq.gz" | \
+    awk '$1=="1" {print "filter-host=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+    ## Instantly wipe the massive host BAM for this specific sample
+    rm "${prj}/cache/remove_host/${i}_host_mapped.bam"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Remove any remaining human reads with kraken2 
+    kraken2 --db "${db}/kraken2/HPRC_db" --threads "${t}" \
+        --report "${prj}/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.kraken2.report" \
+        --output "${prj}/cache/remove_host/${i}.filtered.nonrRNA.nonhost.HPRC.kraken2.output" --use-mpa-style \
+        --gzip-compressed \
+        --paired "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_1.fastq.gz" "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_2.fastq.gz" \
+        --unclassified-out "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC#.fastq"
+    ## Append updated read count following human sequence removal
+    seqtk fqchk "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_1.fastq" | \
+    awk '$1=="1" {print "filter-human=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+    ## Compress the fastq files
+    pigz -p "${t}" "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_1.fastq"
+    pigz -p "${t}" "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_2.fastq"
+done < "${prj}/IDs.list"
+
+## Clear cache to reduce storage footprint (comment if keeping intermediate files is required)
+rm -r "${prj}/cache/remove_host"

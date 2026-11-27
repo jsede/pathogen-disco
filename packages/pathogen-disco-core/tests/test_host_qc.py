@@ -1,0 +1,917 @@
+"""Comprehensive unit tests for pathogen_disco.qc (MetaCOXI, sex-check, read retention)."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+import yaml
+
+from pathogen_disco.qc import run_qc_host
+from pathogen_disco.qc.metacoxi import METACOXI_SUMMARY_COLS, profile_metacoxi
+from pathogen_disco.qc.read_retention import (
+    cigar_aligned_length,
+    evaluate_read_retention,
+    is_host_aligned_read,
+    screen_spikeins_and_polyx,
+    should_retain_read_pair,
+    trim_poly_g_and_poly_x,
+)
+from pathogen_disco.qc.sex_check import SEX_CHECK_COLS, evaluate_sex_check
+from pathogen_disco.schemas.config import InputType, RunConfig, RunMode
+from pathogen_disco.schemas.evidence import (
+    METACOXI_COVERAGE_COLS,
+    METACOXI_METADATA_ALL_COLS,
+    SchemaValidationError,
+)
+from pathogen_disco.schemas.manifest import HostSpec
+
+
+def _write_pileup(path: Path, rows: list[list[Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        writer.writerow(METACOXI_COVERAGE_COLS)
+        for row in rows:
+            writer.writerow(row)
+    return path
+
+
+def _write_metacoxi_meta(
+    path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    columns: list[str] | None = None,
+) -> Path:
+    cols = columns or list(METACOXI_METADATA_ALL_COLS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=cols, delimiter="\t", extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            defaults: dict[str, Any] = {
+                "Sequence_Length": 658,
+                "Kingdom": "Metazoa",
+                "Kingdom_Taxid": 33208,
+                "Phylum": "Chordata",
+                "Phylum_Taxid": 7711,
+                "Class": "Mammalia",
+                "Class_Taxid": 40674,
+                "Order": "Primates",
+                "Order_Taxid": 9443,
+                "Family": "Hominidae",
+                "Family_Taxid": 9604,
+                "Genus": "Homo",
+                "Genus_Taxid": 9605,
+                "MitochondrialGeneticCode": 2,
+                "host": "Homo sapiens",
+            }
+            merged = {**defaults, **row}
+            writer.writerow({c: merged.get(c, "") for c in cols})
+    return path
+
+
+def _human_host_spec() -> HostSpec:
+    return HostSpec(
+        host_taxid=9606,
+        assembly="T2T-CHM13v2.0",
+        accession="GCF_009914755.1",
+        fcs_screened=True,
+        hostile_masked_bowtie2_prefix="/db/Homo_sapiens",
+        expected_host_class="Mammalia",
+        sex_system="XY",
+        chrX="NC_060947.1",
+        chrY="NC_060948.1",
+        chrX_nonpar_len_bp=151_000_000,
+        chrY_nonpar_len_bp=59_000_000,
+        mito="NC_012920.1",
+        sex_check_supported=True,
+    )
+
+
+def _anser_host_spec() -> HostSpec:
+    return HostSpec(
+        host_taxid=8843,
+        assembly="bAnsAns1.hap1.1",
+        accession="GCA_964211835.1",
+        fcs_screened=False,
+        hostile_masked_bowtie2_prefix="/db/Anser_anser",
+        expected_host_class="Aves",
+        sex_system="ZW",
+        chrX="NC_ZW_Z.1",
+        chrY="NC_ZW_W.1",
+        chrX_nonpar_len_bp=82_000_000,
+        chrY_nonpar_len_bp=18_000_000,
+        sex_check_supported=True,
+    )
+
+
+def test_metacoxi_named_headers_strand_and_coverage_boundaries(tmp_path: Path) -> None:
+    pileup = _write_pileup(
+        tmp_path / "cov.tsv",
+        [
+            # Exact boundary: Plus+Minus = 0+10=10 (minus-only), Covered_percent=25.0, Covered_bases=150 -> KEPT
+            ["COI_MINUS", 3.0, 658, 0.42, 25.0, 150, 0, 10, 0.42, 3.0, 0.5],
+            # Fails read count: 5+4=9 < 10 -> DROPPED
+            ["COI_LOW_READS", 5.0, 658, 0.42, 80.0, 500, 5, 4, 0.42, 5.0, 0.5],
+            # Fails covered_percent: 24.9 < 25.0 -> DROPPED
+            ["COI_LOW_PCT", 5.0, 658, 0.42, 24.9, 160, 10, 10, 0.42, 5.0, 0.5],
+            # Fails covered_bases: 149 < 150 -> DROPPED
+            ["COI_LOW_BASES", 5.0, 658, 0.42, 30.0, 149, 10, 10, 0.42, 5.0, 0.5],
+        ],
+    )
+    meta_rows = [
+        {"Accession": "COI_MINUS", "Species": "Homo sapiens", "Species_Taxid": 9606},
+        {"Accession": "COI_LOW_READS", "Species": "Mus musculus", "Species_Taxid": 10090},
+        {"Accession": "COI_LOW_PCT", "Species": "Rattus norvegicus", "Species_Taxid": 10116},
+        {"Accession": "COI_LOW_BASES", "Species": "Sus scrofa", "Species_Taxid": 9823},
+    ]
+    meta_a = _write_metacoxi_meta(tmp_path / "meta_a.tsv", meta_rows)
+    reordered = [*reversed(METACOXI_METADATA_ALL_COLS), "Extra_Col"]
+    meta_b = _write_metacoxi_meta(tmp_path / "meta_b.tsv", meta_rows, columns=reordered)
+
+    df_a, info_a = profile_metacoxi(
+        "S1",
+        RunMode.CLINICAL,
+        pileup,
+        meta_a,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    df_b, info_b = profile_metacoxi(
+        "S1",
+        RunMode.CLINICAL,
+        pileup,
+        meta_b,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert df_a.columns == METACOXI_SUMMARY_COLS
+    assert df_a.height == 1
+    assert df_a["species_name"].to_list() == ["Homo sapiens"]
+    assert df_a.equals(df_b)
+    assert info_a == info_b
+    assert info_a["host_coi_concordant"] is True
+    assert info_a["coi_status"] == "COI_SIGNAL"
+
+    # Missing Species_Taxid header must raise SchemaValidationError
+    bad_meta = _write_metacoxi_meta(
+        tmp_path / "bad_meta.tsv",
+        meta_rows,
+        columns=[c for c in METACOXI_METADATA_ALL_COLS if c != "Species_Taxid"],
+    )
+    with pytest.raises(SchemaValidationError, match="Species_Taxid"):
+        profile_metacoxi("S1", RunMode.CLINICAL, pileup, bad_meta)
+
+
+def test_metacoxi_empty_taxdump_merged_cycle_deleted_and_slice(tmp_path: Path) -> None:
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {"Accession": "COI_OLD", "Species": "Pteropus alecto", "Species_Taxid": 999001},
+            {"Accession": "COI_DEL", "Species": "Deleted species", "Species_Taxid": 888888},
+            {"Accession": "COI_CYC", "Species": "Cyclic species", "Species_Taxid": 777001},
+        ],
+    )
+    empty_pileup = _write_pileup(tmp_path / "empty.tsv", [])
+    df_empty, info_empty = profile_metacoxi("S_EMPTY", RunMode.WILDLIFE, empty_pileup, meta)
+    assert df_empty.height == 0
+    assert df_empty.columns == METACOXI_SUMMARY_COLS
+    assert info_empty["coi_status"] == "COI_NO_SIGNAL"
+    assert info_empty["host_coi_concordant"] is None
+
+    # Self-contained taxdump with merged redirect, cycle, and delnodes
+    taxdump = tmp_path / "taxdump"
+    taxdump.mkdir()
+    (taxdump / "merged.dmp").write_text(
+        "999001\t|\t9407\t|\n777001\t|\t777002\t|\n777002\t|\t777001\t|\n",
+        encoding="utf-8",
+    )
+    (taxdump / "delnodes.dmp").write_text("888888\t|\n", encoding="utf-8")
+
+    pileup = _write_pileup(
+        tmp_path / "cov.tsv",
+        [
+            ["COI_OLD", 30.0, 658, 0.42, 85.0, 560, 100, 100, 0.42, 30.0, 2.0],
+            ["COI_DEL", 5.0, 658, 0.42, 50.0, 300, 10, 10, 0.42, 5.0, 1.0],
+            ["COI_CYC", 5.0, 658, 0.42, 50.0, 300, 10, 10, 0.42, 5.0, 1.0],
+        ],
+    )
+    df_td, info_td = profile_metacoxi(
+        "S_TD",
+        RunMode.WILDLIFE,
+        pileup,
+        meta,
+        declared_host_taxid=9407,
+        taxdump_dir=taxdump,
+    )
+    assert info_td["host_coi_top_taxid"] == 9407
+    assert info_td["host_coi_concordant"] is True
+    assert "COI_DELETED_TAXID" in info_td["qc_flags"]
+    assert df_td.filter(pl.col("species_name") == "Deleted species")["species_taxid"].to_list() == [
+        None
+    ]
+    assert df_td.filter(pl.col("species_name") == "Cyclic species")["species_taxid"].to_list() == [
+        None
+    ]
+
+    # coi_taxid_slice TSV resolution without taxdump_dir
+    slice_tsv = tmp_path / "coi_slice.tsv"
+    slice_tsv.write_text(
+        "old_taxid\tnew_taxid\tstatus\tscientific_name\tphylum\tclass\n"
+        "999001\t9407\tactive\tPteropus alecto\tChordata\tMammalia\n",
+        encoding="utf-8",
+    )
+    pileup_slice = _write_pileup(
+        tmp_path / "cov_slice.tsv",
+        [["COI_OLD", 30.0, 658, 0.42, 85.0, 560, 100, 100, 0.42, 30.0, 2.0]],
+    )
+    _, info_slice = profile_metacoxi(
+        "S_SLICE",
+        RunMode.WILDLIFE,
+        pileup_slice,
+        meta,
+        declared_host_taxid=9407,
+        coi_taxid_slice=slice_tsv,
+    )
+    assert info_slice["host_coi_top_taxid"] == 9407
+    assert info_slice["host_coi_concordant"] is True
+
+
+def test_metacoxi_clinical_swap_vs_pooled_wildlife_and_parasite(tmp_path: Path) -> None:
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {
+                "Accession": "COI_9407",
+                "Species": "Pteropus alecto",
+                "Species_Taxid": 9407,
+                "host": "Pteropus alecto",
+            },
+            {
+                "Accession": "COI_9408",
+                "Species": "Pteropus poliocephalus",
+                "Species_Taxid": 9408,
+                "host": "Pteropus poliocephalus",
+            },
+            {
+                "Accession": "COI_9406",
+                "Species": "Rousettus leschenaultii",
+                "Species_Taxid": 9406,
+                "host": "Rousettus leschenaultii",
+            },
+            {
+                "Accession": "COI_9823",
+                "Species": "Sus scrofa",
+                "Species_Taxid": 9823,
+                "host": "Sus scrofa",
+            },
+            {
+                "Accession": "COI_TICK",
+                "Phylum": "Arthropoda",
+                "Class": "Arachnida",
+                "Species": "Ixodes holocyclus",
+                "Species_Taxid": 6945,
+                "MitochondrialGeneticCode": 5,
+            },
+        ],
+    )
+    # Pooled wildlife (0.36/0.34/0.30) + tick (87 reads) -> concordant + COI_PARASITE_OR_VECTOR_SIGNAL
+    pooled = _write_pileup(
+        tmp_path / "pooled.tsv",
+        [
+            ["COI_9407", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
+            ["COI_9408", 38.0, 658, 0.42, 82.0, 540, 170, 170, 0.42, 36.0, 5.0],
+            ["COI_9406", 34.0, 658, 0.42, 80.0, 520, 150, 150, 0.42, 32.0, 5.0],
+            ["COI_TICK", 12.0, 658, 0.39, 60.0, 400, 44, 43, 0.40, 11.0, 3.0],
+        ],
+    )
+    _, info_pooled = profile_metacoxi(
+        "W_POOL", RunMode.WILDLIFE, pooled, meta, declared_host_taxid=9407
+    )
+    assert info_pooled["host_coi_concordant"] is True
+    assert "HOST_COI_MISMATCH" not in info_pooled["qc_flags"]
+    assert info_pooled["coi_status"] == "COI_PARASITE_OR_VECTOR_SIGNAL"
+
+    # Clinical mode with 0.36 declared vs 0.64 foreign (single_coi_swap_min=0.50) -> HOST_COI_MISMATCH
+    swap_clin = _write_pileup(
+        tmp_path / "swap_clin.tsv",
+        [
+            ["COI_9823", 60.0, 658, 0.44, 88.0, 580, 320, 320, 0.44, 58.0, 5.0],
+            ["COI_9407", 30.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 28.0, 5.0],
+        ],
+    )
+    _, info_clin_swap = profile_metacoxi(
+        "C_SWAP", RunMode.CLINICAL, swap_clin, meta, declared_host_taxid=9407
+    )
+    assert info_clin_swap["host_coi_concordant"] is False
+    assert "HOST_COI_MISMATCH" in info_clin_swap["qc_flags"]
+
+    # Wildlife swap: declared < 0.20 AND foreign >= 0.50 -> HOST_COI_MISMATCH
+    swap_wild = _write_pileup(
+        tmp_path / "swap_wild.tsv",
+        [
+            ["COI_9823", 150.0, 658, 0.44, 88.0, 580, 450, 440, 0.44, 148.0, 10.0],
+            ["COI_9407", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
+        ],
+    )
+    _, info_wild_swap = profile_metacoxi(
+        "W_SWAP", RunMode.WILDLIFE, swap_wild, meta, declared_host_taxid=9407
+    )
+    assert info_wild_swap["host_coi_concordant"] is False
+    assert "HOST_COI_MISMATCH" in info_wild_swap["qc_flags"]
+
+
+def test_sex_check_xy_zw_low_depth_unsupported_and_rna_advisory(tmp_path: Path) -> None:
+    human = _human_host_spec()
+    anser = _anser_host_spec()
+
+    # XY Male & Female
+    xy_male = _write_pileup(
+        tmp_path / "xy_male.tsv",
+        [
+            ["NC_060925.1", 20.0, 248_000_000, 0.41, 80.0, 100_000, 5000, 5000, 0.41, 20.0, 2.0],
+            ["NC_060947.1", 5.0, 151_000_000, 0.40, 50.0, 30_000, 2500, 2500, 0.40, 5.0, 1.0],
+            ["NC_060948.1", 5.0, 59_000_000, 0.40, 50.0, 15_000, 1000, 950, 0.40, 5.0, 1.0],
+        ],
+    )
+    df_m, info_m = evaluate_sex_check("S_M", InputType.DNA, human, xy_male, declared_sex="M")
+    assert df_m.columns == SEX_CHECK_COLS
+    assert df_m.height == 1
+    assert info_m["called_sex"] == "Male"
+    assert info_m["sex_concordant"] is True
+
+    # DNA sex discordance
+    _, info_disc = evaluate_sex_check("S_DISC", InputType.DNA, human, xy_male, declared_sex="F")
+    assert info_disc["sex_concordant"] is False
+    assert "SEX_DISCORDANCE" in info_disc["qc_flags"]
+
+    # RNA advisory only (never SEX_DISCORDANCE)
+    _, info_rna = evaluate_sex_check("S_RNA", InputType.RNA, human, xy_male, declared_sex="F")
+    assert info_rna["genetic_sex_call"] == "RNA_EXPRESSION_SEX_MARKER_Male"
+    assert info_rna["sex_concordant"] is None
+    assert "SEX_DISCORDANCE" not in info_rna["qc_flags"]
+
+    # ZW Anser: ZZ=Male, ZW=Female (W_depth/Z_depth = 4.01 > 2.50, no upper cap!)
+    zw_female = _write_pileup(
+        tmp_path / "zw_f.tsv",
+        [
+            ["NC_AUTO_1", 15.0, 100_000_000, 0.41, 80.0, 80_000, 5000, 5000, 0.41, 15.0, 2.0],
+            ["NC_ZW_Z.1", 5.0, 82_000_000, 0.40, 50.0, 25_000, 1250, 1250, 0.40, 5.0, 1.0],
+            ["NC_ZW_W.1", 10.0, 18_000_000, 0.40, 70.0, 15_000, 1100, 1100, 0.40, 10.0, 1.0],
+        ],
+    )
+    df_zw, info_zw = evaluate_sex_check("BIRD_F", InputType.DNA, anser, zw_female, declared_sex="F")
+    assert df_zw["sex_system"].to_list() == ["ZW"]
+    assert df_zw["called_sex"].to_list() == ["Female"]
+    assert info_zw["called_sex"] == "Female"
+    assert info_zw["sex_concordant"] is True
+
+    # Low depth / 0-0 -> INDETERMINATE_LOW_DEPTH / Undetermined_Low_Depth (never Male)
+    zero = _write_pileup(
+        tmp_path / "zero.tsv",
+        [
+            ["NC_060925.1", 0.0, 248_000_000, 0.41, 0.0, 0, 0, 0, 0.0, 0.0, 0.0],
+            ["NC_060947.1", 0.0, 151_000_000, 0.40, 0.0, 0, 0, 0, 0.0, 0.0, 0.0],
+            ["NC_060948.1", 0.0, 59_000_000, 0.40, 0.0, 0, 0, 0, 0.0, 0.0, 0.0],
+        ],
+    )
+    _, info_zero = evaluate_sex_check("S_ZERO", InputType.DNA, human, zero)
+    assert info_zero["genetic_sex_call"] == "INDETERMINATE_LOW_DEPTH"
+    assert info_zero["called_sex"] == "Undetermined_Low_Depth"
+
+    # Unsupported host
+    bat = HostSpec(
+        host_taxid=9407,
+        assembly="ASM32557v1",
+        accession="GCF_000325575.1",
+        hostile_masked_bowtie2_prefix="/db/bat",
+        expected_host_class="Mammalia",
+        sex_check_supported=False,
+    )
+    _, info_unsup = evaluate_sex_check("S_BAT", InputType.DNA, bat, zero)
+    assert info_unsup["genetic_sex_call"] == "SEX_CHECK_UNSUPPORTED"
+
+
+def test_read_retention_rna_vs_dna_and_omitted_rrna_stats(tmp_path: Path) -> None:
+    stats_fail = tmp_path / "fail_rrna.json"
+    stats_fail.write_text(
+        json.dumps(
+            {
+                "post_complexity_pairs": 1_000_000,
+                "sortmerna_rrna_pairs": 880_000,
+                "nonrrna_pairs": 120_000,
+                "other_rRNA_pct": 12.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    qc_rna_fail = evaluate_read_retention(
+        "S_RNA_FAIL", RunMode.CLINICAL, InputType.RNA, rrna_stats=stats_fail
+    )
+    assert qc_rna_fail.ribo_depletion_status == "FAIL"
+    assert qc_rna_fail.ribo_depletion_qc_status == "FAIL_RIBO_DEPLETION"
+    assert qc_rna_fail.can_certify_negative is False
+    assert "RIBO_DEPLETION_FAILURE" in qc_rna_fail.qc_flags
+    assert "INSUFFICIENT_NONRRNA_DEPTH" in qc_rna_fail.qc_flags
+    assert "OTHER_RRNA_AUDIT_REQUIRED" in qc_rna_fail.qc_flags
+
+    qc_dna = evaluate_read_retention(
+        "S_DNA_BYPASS", RunMode.CLINICAL, InputType.DNA, rrna_stats=stats_fail
+    )
+    assert qc_dna.ribo_depletion_status == "NOT_APPLICABLE"
+    assert qc_dna.ribo_depletion_qc_status == "NOT_APPLICABLE_DNA"
+    assert qc_dna.rrna_reads_discarded == 0
+    assert qc_dna.can_certify_negative is True
+    assert "RIBO_DEPLETION_FAILURE" not in qc_dna.qc_flags
+
+    # RNA omitting --rrna-stats must NOT emit false INSUFFICIENT_NONRRNA_DEPTH or NOT_APPLICABLE_DNA
+    fastp_low = tmp_path / "fastp_low.json"
+    fastp_low.write_text(
+        json.dumps(
+            {
+                "summary": {
+                    "before_filtering": {"total_reads": 240},
+                    "after_filtering": {"total_reads": 220},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    qc_rna_no_stats = evaluate_read_retention(
+        "S_RNA_NO_RRNA",
+        RunMode.CLINICAL,
+        InputType.RNA,
+        fastp_json=fastp_low,
+        phix_removed=20,
+        ercc_removed=10,
+    )
+    assert qc_rna_no_stats.ribo_depletion_status == "NOT_RUN"
+    assert qc_rna_no_stats.ribo_depletion_qc_status == "NOT_RUN"
+    assert "INSUFFICIENT_NONRRNA_DEPTH" not in qc_rna_no_stats.qc_flags
+    assert qc_rna_no_stats.can_certify_negative is True
+
+    # Wildlife depth floor 500K vs WARN 55%
+    stats_warn = tmp_path / "warn_rrna.json"
+    stats_warn.write_text(
+        json.dumps(
+            {
+                "post_complexity_pairs": 1_200_000,
+                "rrna_pairs": 660_000,
+                "nonrrna_pairs": 540_000,
+                "other_rRNA_pct": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    qc_wild_warn = evaluate_read_retention(
+        "W_WARN",
+        RunMode.WILDLIFE,
+        InputType.RNA,
+        rrna_stats=stats_warn,
+        human_handler_reads_rpm=125.0,
+    )
+    assert qc_wild_warn.ribo_depletion_status == "WARN"
+    assert qc_wild_warn.ribo_depletion_qc_status == "PARTIAL_RIBO_DEPLETION_WARN"
+    assert "INSUFFICIENT_NONRRNA_DEPTH" not in qc_wild_warn.qc_flags
+    assert "HUMAN_HANDLER_CONTAMINATION" in qc_wild_warn.qc_flags
+
+
+def test_tradeoff3_cigar_host_retention_fm_b3_and_spikein_fm_c3() -> None:
+    cfg = RunConfig()
+    assert cigar_aligned_length("38M112S") == 38
+    assert cigar_aligned_length("150M") == 150
+    assert is_host_aligned_read("150M", 150, 0, input_type=InputType.RNA, config=cfg) is True
+    assert is_host_aligned_read("38M112S", 150, 0, input_type=InputType.RNA, config=cfg) is False
+    # DNA requires >= 0.70, RNA >= 0.65
+    assert is_host_aligned_read("100M50S", 150, 0, input_type=InputType.DNA, config=cfg) is False
+    assert is_host_aligned_read("100M50S", 150, 0, input_type=InputType.RNA, config=cfg) is True
+
+    # FM-B3: 10 T. gondii TUB1 (38M112S + 1 HPRC hit group) retained, 50 H. sapiens ACTB (150M) depleted
+    assert (
+        should_retain_read_pair(
+            "38M112S",
+            150,
+            0,
+            "*",
+            150,
+            0,
+            mode=RunMode.CLINICAL,
+            input_type=InputType.RNA,
+            hprc_hit_groups=1,
+            hprc_confidence=0.30,
+            config=cfg,
+        )
+        is True
+    )
+    assert (
+        should_retain_read_pair(
+            "150M",
+            150,
+            0,
+            "150M",
+            150,
+            0,
+            mode=RunMode.CLINICAL,
+            input_type=InputType.RNA,
+            hprc_hit_groups=5,
+            hprc_confidence=0.40,
+            config=cfg,
+        )
+        is False
+    )
+    # HPRC skipped in wildlife mode even with >= 3 hit groups
+    assert (
+        should_retain_read_pair(
+            "*",
+            150,
+            0,
+            "*",
+            150,
+            0,
+            mode=RunMode.WILDLIFE,
+            input_type=InputType.RNA,
+            hprc_hit_groups=4,
+            hprc_confidence=0.50,
+            config=cfg,
+        )
+        is True
+    )
+
+    # FM-C3: 20 PhiX, 10 ERCC, 10 poly-G (35bp + 115G), 10 JEV
+    prefix_35 = "ACGTACGTAC" * 3 + "ACGTA"
+    assert trim_poly_g_and_poly_x(prefix_35 + "G" * 115, min_poly_len=10) == prefix_35
+    pairs: list[dict[str, Any]] = []
+    valid_seq = "ACGTACGTAC" * 15
+    for i in range(20):
+        pairs.append(
+            {
+                "read_id": f"phix_{i}",
+                "r1_seq": valid_seq,
+                "r2_seq": valid_seq,
+                "spikein_target": "PhiX174",
+                "spikein_pident": 99.5,
+                "spikein_qcov": 1.0,
+            }
+        )
+    for i in range(10):
+        pairs.append(
+            {
+                "read_id": f"ercc_{i}",
+                "r1_seq": valid_seq,
+                "r2_seq": valid_seq,
+                "spikein_target": "ERCC-00002",
+                "spikein_pident": 99.0,
+                "spikein_qcov": 0.95,
+            }
+        )
+    for i in range(10):
+        pairs.append(
+            {
+                "read_id": f"polyg_{i}",
+                "r1_seq": ("ACGTACGTAC" * 3 + "ACGTN") + ("G" * 115),
+                "r2_seq": valid_seq,
+            }
+        )
+    for i in range(10):
+        pairs.append({"read_id": f"jev_{i}", "r1_seq": valid_seq, "r2_seq": valid_seq})
+
+    screened = screen_spikeins_and_polyx(pairs)
+    assert screened["phix_reads_removed"] == 20
+    assert screened["ercc_reads_removed"] == 10
+    assert screened["polyx_length_dropped"] == 10
+    assert len(screened["retained_pairs"]) == 10
+
+
+def test_run_qc_host_manifest_lookup_and_outputs(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_data = {
+        "schema_version": "2.0",
+        "manifest_id": "unit_m",
+        "created_utc": "2026-11-27T00:00:00Z",
+        "taxonomy": {"ncbi_taxdump": {"path": str(tmp_path / "missing_taxdump")}},
+        "databases": {},
+        "hosts": {
+            "Anser_anser": {
+                "host_taxid": 8843,
+                "assembly": "bAnsAns1",
+                "accession": "GCA_964211835.1",
+                "hostile_masked_bowtie2_prefix": "/db/anser",
+                "expected_host_class": "Aves",
+                "sex_system": "ZW",
+                "chrX": "NC_ZW_Z.1",
+                "chrY": "NC_ZW_W.1",
+                "chrX_nonpar_len_bp": 82_000_000,
+                "chrY_nonpar_len_bp": 18_000_000,
+                "sex_check_supported": True,
+            }
+        },
+    }
+    manifest_path.write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
+
+    zw_pileup = _write_pileup(
+        tmp_path / "zw.tsv",
+        [
+            ["NC_AUTO", 15.0, 100_000_000, 0.41, 80.0, 80_000, 5000, 5000, 0.41, 15.0, 2.0],
+            ["NC_ZW_Z.1", 5.0, 82_000_000, 0.40, 50.0, 25_000, 1250, 1250, 0.40, 5.0, 1.0],
+            ["NC_ZW_W.1", 10.0, 18_000_000, 0.40, 70.0, 15_000, 1100, 1100, 0.40, 10.0, 1.0],
+        ],
+    )
+    out_dir = tmp_path / "qc_out"
+    qc = run_qc_host(
+        sample_id="BIRD_1",
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.DNA,
+        host_name="Anser_anser",
+        manifest_path=manifest_path,
+        host_pileup=zw_pileup,
+        declared_sex="F",
+        out_dir=out_dir,
+    )
+    assert qc.called_sex == "Female"
+    assert qc.sex_concordant is True
+    assert (out_dir / "host_qc.json").is_file()
+    assert (out_dir / "metacoxi_summary.tsv").is_file()
+    assert (out_dir / "sex_check.tsv").is_file()
+
+    with pytest.raises(ValueError, match=r"not found in manifest\.hosts"):
+        run_qc_host(
+            sample_id="BAD_HOST",
+            mode=RunMode.WILDLIFE,
+            input_type=InputType.DNA,
+            host_name="Unknown_species",
+            manifest_path=manifest_path,
+        )
+
+
+def test_rrna_stats_2col_headered_empty_and_malformed(tmp_path: Path) -> None:
+    # 1. 2-column headered TSV must NOT silently pass as a key-value map
+    tsv_2col = tmp_path / "rrna_2col.tsv"
+    tsv_2col.write_text(
+        "post_complexity_pairs\trrna_pairs\n1000000\t850000\n",
+        encoding="utf-8",
+    )
+    qc_2col = evaluate_read_retention(
+        "S_2COL", RunMode.CLINICAL, InputType.RNA, rrna_stats=tsv_2col
+    )
+    assert qc_2col.ribo_depletion_status == "FAIL"
+    assert qc_2col.rrna_reads_discarded == 850_000
+    assert qc_2col.effective_nonrrna_read_pairs == 150_000
+    assert qc_2col.rrna_total_pct == 85.0
+    assert qc_2col.can_certify_negative is False
+    assert "RIBO_DEPLETION_FAILURE" in qc_2col.qc_flags
+    assert "INSUFFICIENT_NONRRNA_DEPTH" in qc_2col.qc_flags
+
+    # 2. 2-column key-value TSV continues to parse accurately
+    tsv_kv = tmp_path / "rrna_kv.tsv"
+    tsv_kv.write_text(
+        "post_complexity_pairs\t1000000\nrrna_pairs\t850000\n",
+        encoding="utf-8",
+    )
+    qc_kv = evaluate_read_retention("S_KV", RunMode.CLINICAL, InputType.RNA, rrna_stats=tsv_kv)
+    assert qc_kv.ribo_depletion_status == "FAIL"
+    assert qc_kv.rrna_reads_discarded == 850_000
+
+    # 3. Empty {} JSON and empty TSV in RNA mode behave identically to rrna_stats=None (NOT_RUN + fastp fallback)
+    fastp_json = tmp_path / "fastp.json"
+    fastp_json.write_text(
+        json.dumps({"summary": {"after_filtering": {"total_reads": 3_000_000}}}),
+        encoding="utf-8",
+    )
+    empty_json = tmp_path / "empty_rrna.json"
+    empty_json.write_text("{}", encoding="utf-8")
+    qc_empty_json = evaluate_read_retention(
+        "S_EMPTY_JSON",
+        RunMode.CLINICAL,
+        InputType.RNA,
+        fastp_json=fastp_json,
+        rrna_stats=empty_json,
+    )
+    assert qc_empty_json.ribo_depletion_status == "NOT_RUN"
+    assert qc_empty_json.ribo_depletion_qc_status == "NOT_RUN"
+    assert qc_empty_json.effective_nonrrna_read_pairs == 1_500_000
+    assert qc_empty_json.can_certify_negative is True
+
+    empty_tsv = tmp_path / "empty_rrna.tsv"
+    empty_tsv.write_text("", encoding="utf-8")
+    qc_empty_tsv = evaluate_read_retention(
+        "S_EMPTY_TSV",
+        RunMode.CLINICAL,
+        InputType.RNA,
+        fastp_json=fastp_json,
+        rrna_stats=empty_tsv,
+    )
+    assert qc_empty_tsv.ribo_depletion_status == "NOT_RUN"
+    assert qc_empty_tsv.effective_nonrrna_read_pairs == 1_500_000
+
+    # 4. Non-empty rrna_stats with no recognized numeric metric raises SchemaValidationError
+    bad_json = tmp_path / "bad_rrna.json"
+    bad_json.write_text(json.dumps({"unexpected_key": 123}), encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="no recognized numeric rRNA metric"):
+        evaluate_read_retention("S_BAD_J", RunMode.CLINICAL, InputType.RNA, rrna_stats=bad_json)
+
+    bad_tsv = tmp_path / "bad_rrna.tsv"
+    bad_tsv.write_text("col_a\tcol_b\n1000\t2000\n", encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="no recognized numeric rRNA metric"):
+        evaluate_read_retention("S_BAD_T", RunMode.CLINICAL, InputType.RNA, rrna_stats=bad_tsv)
+
+    non_numeric_tsv = tmp_path / "non_numeric_rrna.tsv"
+    non_numeric_tsv.write_text("rrna_pairs\tnot_a_number\n", encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="no recognized numeric rRNA metric"):
+        evaluate_read_retention(
+            "S_BAD_NUM", RunMode.CLINICAL, InputType.RNA, rrna_stats=non_numeric_tsv
+        )
+
+
+def test_sex_check_partial_na_raises_schema_validation_error(tmp_path: Path) -> None:
+    human = _human_host_spec()
+    # 1 of 3 rows has NA (33% <= 50%, so read_metacoxi_coverage allows it through with None)
+    partial_na = _write_pileup(
+        tmp_path / "partial_na.tsv",
+        [
+            ["NC_060925.1", 20.0, 248_000_000, 0.41, 80.0, 100_000, 5000, 5000, 0.41, 20.0, 2.0],
+            ["NC_060947.1", 5.0, 151_000_000, 0.40, 50.0, 30_000, 2500, 2500, 0.40, 5.0, 1.0],
+            ["NC_060948.1", 5.0, 59_000_000, 0.40, 50.0, 15_000, "NA", 950, 0.40, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-numeric"):
+        evaluate_sex_check("S_NA_PLUS", InputType.DNA, human, partial_na)
+
+    partial_na_len = _write_pileup(
+        tmp_path / "partial_na_len.tsv",
+        [
+            ["NC_060925.1", 20.0, "NA", 0.41, 80.0, 100_000, 5000, 5000, 0.41, 20.0, 2.0],
+            ["NC_060947.1", 5.0, 151_000_000, 0.40, 50.0, 30_000, 2500, 2500, 0.40, 5.0, 1.0],
+            ["NC_060948.1", 5.0, 59_000_000, 0.40, 50.0, 15_000, 1000, 950, 0.40, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-numeric"):
+        evaluate_sex_check("S_NA_LEN", InputType.DNA, human, partial_na_len)
+
+
+def test_read_len_zero_and_phix_description_matching() -> None:
+    cfg = RunConfig()
+    # Explicit read_len <= 0 must return False immediately rather than falling back to query_len
+    assert is_host_aligned_read("150M", 0, 0, input_type=InputType.DNA, config=cfg) is False
+    assert is_host_aligned_read("150M", -5, 0, input_type=InputType.RNA, config=cfg) is False
+    # read_len=None still falls back to query_len
+    assert is_host_aligned_read("150M", None, 0, input_type=InputType.DNA, config=cfg) is True
+
+    valid_seq = "ACGTACGTAC" * 15
+    screened = screen_spikeins_and_polyx(
+        [
+            {
+                "read_id": "phix_desc",
+                "r1_seq": valid_seq,
+                "r2_seq": valid_seq,
+                "spikein_target": "NC_001422.1 Enterobacteria phage phiX174",
+                "spikein_pident": 99.0,
+                "spikein_qcov": 1.0,
+            },
+            {
+                "read_id": "phix_prefix",
+                "r1_seq": valid_seq,
+                "r2_seq": valid_seq,
+                "spikein_target": "PhiX_control_contig",
+                "spikein_pident": 99.0,
+                "spikein_qcov": 1.0,
+            },
+            {
+                "read_id": "keep_sample",
+                "r1_seq": valid_seq,
+                "r2_seq": valid_seq,
+            },
+        ]
+    )
+    assert screened["phix_reads_removed"] == 2
+    assert [p["read_id"] for p in screened["retained_pairs"]] == ["keep_sample"]
+
+
+def test_metacoxi_merged_synonym_collapse_and_unique_order(tmp_path: Path) -> None:
+    taxdump = tmp_path / "taxdump"
+    taxdump.mkdir()
+    (taxdump / "merged.dmp").write_text("999001\t|\t9407\t|\n", encoding="utf-8")
+    (taxdump / "names.dmp").write_text(
+        "9407\t|\tPteropus alecto\t|\t\t|\tscientific name\t|\n",
+        encoding="utf-8",
+    )
+
+    # Include duplicate Accession rows to verify maintain_order=True keeps first
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {"Accession": "COI_SYN", "Species": "Pteropus gouldii", "Species_Taxid": 999001},
+            {"Accession": "COI_SYN", "Species": "Wrong duplicate", "Species_Taxid": 999999},
+            {"Accession": "COI_CAN", "Species": "Pteropus alecto", "Species_Taxid": 9407},
+        ],
+    )
+    pileup = _write_pileup(
+        tmp_path / "cov.tsv",
+        [
+            ["COI_SYN", 20.0, 658, 0.42, 85.0, 560, 60, 60, 0.42, 20.0, 1.0],
+            ["COI_CAN", 25.0, 658, 0.42, 85.0, 560, 80, 80, 0.42, 25.0, 1.0],
+        ],
+    )
+    df, info = profile_metacoxi(
+        "S_MERGE",
+        RunMode.WILDLIFE,
+        pileup,
+        meta,
+        declared_host_taxid=9407,
+        taxdump_dir=taxdump,
+    )
+    assert df.height == 1
+    assert df["species_taxid"].to_list() == [9407]
+    assert df["species_name"].to_list() == ["Pteropus alecto"]
+    assert df["n_accessions"].to_list() == [2]
+    assert df["total_reads"].to_list() == [280]
+    assert list(info["species_table"].keys()) == ["Pteropus alecto"]
+    assert info["host_coi_concordant"] is True
+
+
+def test_metacoxi_partial_na_or_nonfinite_raises_schema_validation_error(tmp_path: Path) -> None:
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {"Accession": "A1", "Species": "Homo sapiens", "Species_Taxid": 9606},
+            {"Accession": "A2", "Species": "Mus musculus", "Species_Taxid": 10090},
+            {"Accession": "A3", "Species": "Sus scrofa", "Species_Taxid": 9823},
+        ],
+    )
+    # 1 of 3 rows has Avg_fold=NA (<= 50%, so read_metacoxi_coverage leaves None)
+    na_avg_fold = _write_pileup(
+        tmp_path / "na_avg_fold.tsv",
+        [
+            ["A1", "NA", 658, 0.4, 80.0, 500, 50, 50, 0.4, 20.0, 1.0],
+            ["A2", 10.0, 658, 0.4, 70.0, 450, 20, 20, 0.4, 10.0, 1.0],
+            ["A3", 5.0, 658, 0.4, 60.0, 400, 10, 10, 0.4, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-finite"):
+        profile_metacoxi("S_NA", RunMode.CLINICAL, na_avg_fold, meta, declared_host_taxid=9606)
+
+    # Non-finite NaN/inf in Avg_fold or Covered_percent must also raise SchemaValidationError
+    nan_avg_fold = _write_pileup(
+        tmp_path / "nan_avg_fold.tsv",
+        [
+            ["A1", "NaN", 658, 0.4, 80.0, 500, 50, 50, 0.4, 20.0, 1.0],
+            ["A2", 10.0, 658, 0.4, 70.0, 450, 20, 20, 0.4, 10.0, 1.0],
+            ["A3", 5.0, 658, 0.4, 60.0, 400, 10, 10, 0.4, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-finite"):
+        profile_metacoxi("S_NAN", RunMode.CLINICAL, nan_avg_fold, meta, declared_host_taxid=9606)
+
+    inf_cov_pct = _write_pileup(
+        tmp_path / "inf_cov_pct.tsv",
+        [
+            ["A1", 20.0, 658, 0.4, "inf", 500, 50, 50, 0.4, 20.0, 1.0],
+            ["A2", 10.0, 658, 0.4, 70.0, 450, 20, 20, 0.4, 10.0, 1.0],
+            ["A3", 5.0, 658, 0.4, 60.0, 400, 10, 10, 0.4, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-finite"):
+        profile_metacoxi("S_INF", RunMode.CLINICAL, inf_cov_pct, meta, declared_host_taxid=9606)
+
+    na_plus = _write_pileup(
+        tmp_path / "na_plus.tsv",
+        [
+            ["A1", 20.0, 658, 0.4, 80.0, 500, "NA", 50, 0.4, 20.0, 1.0],
+            ["A2", 10.0, 658, 0.4, 70.0, 450, 20, 20, 0.4, 10.0, 1.0],
+            ["A3", 5.0, 658, 0.4, 60.0, 400, 10, 10, 0.4, 5.0, 1.0],
+        ],
+    )
+    with pytest.raises(SchemaValidationError, match="Null or non-finite"):
+        profile_metacoxi("S_PLUS", RunMode.CLINICAL, na_plus, meta, declared_host_taxid=9606)
+
+
+def test_rrna_stats_negative_metrics_raise_schema_validation_error(tmp_path: Path) -> None:
+    neg_pairs = tmp_path / "neg_pairs.json"
+    neg_pairs.write_text(
+        json.dumps({"post_complexity_pairs": 1_000_000, "rrna_pairs": -50}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="Negative value"):
+        evaluate_read_retention("S_NEG1", RunMode.CLINICAL, InputType.RNA, rrna_stats=neg_pairs)
+
+    neg_pct = tmp_path / "neg_pct.tsv"
+    neg_pct.write_text("rrna_total_pct\t-1.5\n", encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="Negative value"):
+        evaluate_read_retention("S_NEG2", RunMode.CLINICAL, InputType.RNA, rrna_stats=neg_pct)
+
+    neg_nonhost = tmp_path / "neg_nonhost.json"
+    neg_nonhost.write_text(
+        json.dumps({"post_complexity_pairs": 1_000_000, "nonhost_pairs": -10}),
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="Negative value"):
+        evaluate_read_retention("S_NEG3", RunMode.CLINICAL, InputType.RNA, rrna_stats=neg_nonhost)
+
+    neg_dna = tmp_path / "neg_dna.json"
+    neg_dna.write_text(json.dumps({"post_complexity_pairs": -100}), encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="Negative value"):
+        evaluate_read_retention("S_NEG4", RunMode.CLINICAL, InputType.DNA, rrna_stats=neg_dna)

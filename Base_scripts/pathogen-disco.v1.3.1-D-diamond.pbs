@@ -1,0 +1,53 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-D-diamond
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l jobfs=500GB
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directory for cached copy of Diamond DB on jobfs
+mkdir -p "$PBS_JOBFS/diamond_db"
+
+## Copy DB to JobFS
+echo "Syncing DIAMOND DB to JobFS..."
+rsync -av "${db}/diamond/clustered_nr.dmnd" "$PBS_JOBFS/diamond_db/"
+ls -lh "$PBS_JOBFS/diamond_db"
+
+## Prepare directory for contig annotation
+mkdir -p "${prj}/annotate"
+
+while IFS= read -r i; do
+    ## Annotate nonhost contigs with diamond against nr db
+    diamond blastp --threads "${t}" \
+        --db "$PBS_JOBFS/diamond_db/clustered_nr.dmnd" \
+        --query "${prj}/assemble_nonhost/${i}_nonhost.contigs.orfs_aa.fa" \
+        --out "${prj}/annotate/${i}_nonhost.contigs.orfs_aa.diamond.nr_tax.output" \
+        --more-sensitive \
+        --evalue 1e-5 \
+        --max-target-seqs 50 \
+        --max-hsps 1 \
+        --tmpdir "$PBS_JOBFS" \
+        --outfmt 6 qseqid qlen sseqid stitle pident length evalue bitscore staxids
+done < "${prj}/IDs.list"

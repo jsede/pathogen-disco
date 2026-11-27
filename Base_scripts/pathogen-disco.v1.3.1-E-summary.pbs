@@ -1,0 +1,182 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-E-summary
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directories for final summaries and reports
+mkdir -p "${prj}/summaries"
+mkdir -p "${prj}/reports"
+
+while IFS= read -r i; do
+    ## Data prep - denovo assembly contig stats
+    echo "Extracting contig stats for ${i}..."
+    {
+        echo -e "contig_id\tflag\tcoverage\tlength"
+        grep ">" "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa" | \
+            cut -d ">" -f2 | \
+            tr ' ' '\t' | \
+            sed 's/flag=//g' | \
+            sed 's/multi=//g' | \
+            sed 's/len=//g'
+    } > "${prj}/summaries/${i}_nonhost.contigs.stats.txt"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Data prep - kallisto abundance
+    echo "Extracting kallisto abundance for ${i}..."
+    {
+        echo -e "contig_id\tlength_kal\teff_length\test_counts\ttpm"
+        tail -n +2 "${prj}/abundance/${i}_kallisto.abundance.tsv"
+    } > "${prj}/summaries/${i}_nonhost.contigs.abundance_tpm.txt"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Data prep - remapping abundance
+    echo "Extracting remapping coverage for ${i}..."
+    {
+        echo -e "contig_id\tavg_fold\tlength_reads\tplus_reads"
+        cut -f1,2,3,7 "${prj}/abundance/${i}_nonhost.contigs.remapped.coverage.txt" | \
+            tail -n +2
+    } > "${prj}/summaries/${i}_nonhost.contigs.abundance_reads.txt"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Make a headered, one-best-hit blast table
+    echo "Parsing BLAST best hits for ${i}..."
+    raw_blast="${prj}/annotate/${i}_nonhost.contigs.blastn.nt.output"
+    final_blast="${prj}/summaries/${i}_nonhost.contigs.blastn.nt_tax.final.tsv"
+
+    {
+        echo -e "contig_id\tqlen\tsseqid\tstitle\tpident\taln_len\tevalue\tbitscore\tstaxid\tbits_per_bp"
+        awk -F'\t' 'BEGIN {OFS="\t"}
+        {
+            # fields: 1 qseqid 2 qlen 3 sseqid 4 stitle 5 pident 6 length 7 evalue 8 bitscore 9 staxids
+            split($9, tx, /;/);
+            tid=tx[1]
+            if(tid=="") tid="NA"
+            bpb = ($8>0 && $2>0) ? $8/$2 : 0
+            key=$1
+            
+            # best: bitscore ↓, then evalue ↑, then pident ↓
+            if(!(key in seen) || $8>bs[key] || ($8==bs[key] && $7<ev[key]) || ($8==bs[key] && $7==ev[key] && $5>pid[key])) {
+                row[key]=$1 OFS $2 OFS $3 OFS $4 OFS $5 OFS $6 OFS $7 OFS $8 OFS tid OFS bpb
+                bs[key]=$8; ev[key]=$7; pid[key]=$5; seen[key]=1
+            }
+        }
+        END {for(k in row) print row[k]}' "${raw_blast}" | \
+        LC_ALL=C sort -t$'\t' -k1,1
+    } > "${final_blast}"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Make a headered, one-best-hit diamond table
+    echo "Parsing DIAMOND best hits for ${i}..."
+    raw_diamond="${prj}/annotate/${i}_nonhost.contigs.orfs_aa.diamond.nr_tax.output"
+    final_diamond="${prj}/summaries/${i}_nonhost.contigs.diamond.nr_tax.final.tsv"
+
+    {
+        echo -e "contig_id\tqlen_nt\tsseqid\tstitle\tpident\taln_len_aa\tevalue\tbitscore\tstaxid\tbits_per_kbp"
+        awk -F'\t' 'BEGIN {OFS="\t"}
+        NF!=9 { next }  # skip malformed rows quietly
+        {
+            # STRIP THE PRODIGAL ORF SUFFIX HERE SO THEY GROUP BY CONTIG
+            sub(/_[0-9]+$/, "", $1);
+            # 1 qseqid 2 qlen(nt) 3 sseqid 4 stitle 5 pident 6 aalen 7 evalue 8 bits 9 staxids
+            split($9, tx, /;/);
+            tid=tx[1]; if(tid=="") tid="NA"
+            bpk = ($2>0 && $2>0) ? ($8/($2/1000.0)) : 0   # bits per kbp of contig
+            key=$1
+            
+            # choose best: bitscore ↓, then evalue ↑, then pident ↓
+            if(!(key in seen) || $8>bs[key] || ($8==bs[key] && $7<ev[key]) || ($8==bs[key] && $7==ev[key] && $5>pid[key])) {
+                row[key]=$1 OFS $2 OFS $3 OFS $4 OFS $5 OFS $6 OFS $7 OFS $8 OFS tid OFS bpk
+                bs[key]=$8; ev[key]=$7; pid[key]=$5; seen[key]=1
+            }
+        }
+        END {for(k in row) print row[k]}' "${raw_diamond}" | \
+        LC_ALL=C sort -t$'\t' -k1,1
+    } > "${final_diamond}"
+done < "${prj}/IDs.list"
+
+## Define taxonkit variables
+export TAXONKIT_DB="${db}/taxdump"
+export TAXONKIT_CACHE="${prj}/cache"
+
+while IFS= read -r i; do
+    ## Build ranked taxonomy table for unique taxids in blast
+    echo "Building BLAST taxonomy for ${i}..."
+    final_blast="${prj}/summaries/${i}_nonhost.contigs.blastn.nt_tax.final.tsv"
+    taxids="${prj}/summaries/${i}_nonhost.contigs.blastn.nt_tax.final.taxid"
+    taxout="${prj}/summaries/${i}_nonhost.contigs.blastn.nt_tax.final.taxonomy.tsv"
+    tail -n +2 "${final_blast}" | cut -f9 | awk -F';' 'NF && $1!="NA"{print $1}' | sort -u > "${taxids}"
+    {
+        echo -e "taxid\tk\tp\tc\to\tf\tg\ts"
+        taxonkit reformat2 -I 1 \
+            -f "{domain|acellular root|superkingdom}\t{phylum}\t{class}\t{order}\t{family}\t{genus}\t{species}" \
+            < "${taxids}"
+    } > "${taxout}"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Build ranked taxonomy table for unique taxids in diamond
+    echo "Building DIAMOND taxonomy for ${i}..."
+    final_diamond="${prj}/summaries/${i}_nonhost.contigs.diamond.nr_tax.final.tsv"
+    taxids="${prj}/summaries/${i}_nonhost.contigs.diamond.nr_tax.final.taxid"
+    taxout="${prj}/summaries/${i}_nonhost.contigs.diamond.nr_tax.final.taxonomy.tsv"
+    tail -n +2 "${final_diamond}" | cut -f9 | awk -F';' 'NF && $1!="NA"{print $1}' | sort -u > "${taxids}"
+    {
+        echo -e "taxid\tk\tp\tc\to\tf\tg\ts"
+        taxonkit reformat2 -I 1 \
+            -f "{domain|acellular root|superkingdom}\t{phylum}\t{class}\t{order}\t{family}\t{genus}\t{species}" \
+            < "${taxids}"
+    } > "${taxout}"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Merge tables and route output to reports folder
+    echo "Merging parsed summaries into final report for ${i}..."
+    python3 "${db}/scripts/merge_outputs.py" \
+        --dir "${prj}/summaries" \
+        --prefix "${i}" \
+        --out "${prj}/reports/${i}.pipeline-summary.tsv" \
+        --consolidated-hit nt \
+        --consolidated-lineage nt
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Generate final consolidated table for easy viewing in reports folder
+    cut -f1,3-5,11,48-56,65 "${prj}/reports/${i}.pipeline-summary.tsv" | \
+    { 
+        IFS= read -r header; 
+        printf '%s\n' "${header}"; 
+        sort -t$'\t' -nr -k5,5; 
+    } > "${prj}/reports/${i}.pipeline-consolidated.tsv"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Generate a top10 summary for quick overview
+    awk -f "${db}/scripts/parse_mNGS.top10.awk" "${prj}/reports/${i}.pipeline-summary.tsv" > "${prj}/reports/${i}.pipeline-top10.tsv"
+done < "${prj}/IDs.list"

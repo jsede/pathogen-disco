@@ -1,0 +1,162 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-B-assemble
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l jobfs=500GB
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## ---------------------------------------------------------
+##               DYNAMIC RESOURCE ALLOCATION
+## ---------------------------------------------------------
+## Threads: 2/3 to Bowtie2, 1/3 to Samtools
+bt_threads=$(( t * 2 / 3 ))
+st_threads=$(( t - bt_threads ))
+
+## Samtools Memory (per thread): 50% of total RAM divided by sort threads
+st_mem=$(( (m / 2) / st_threads ))
+
+## BBTools Memory: Total RAM minus 20GB OS safety buffer
+pileup_mem=$(( m - 20 ))
+
+echo "Hardware Configured: Total CPUs=${t}, Total RAM=${m}G"
+echo "Allocated: Bowtie2=${bt_threads} CPUs | Samtools=${st_threads} CPUs (${st_mem}G buffer per thread)"
+echo "Allocated: BBTools JVM Heap=${pileup_mem}G"
+## ---------------------------------------------------------
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directories for de novo assembly (caching moved to jobfs)
+mkdir -p "${prj}/assemble_nonhost"
+mkdir -p "${prj}/cache/assemble_nonhost"
+
+while IFS= read -r i; do
+    ## Denovo assemble filtered non-host reads using NVMe jobfs (minimum read length = 300bp)
+    megahit -t "${t}" \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_2.fastq.gz" \
+        -o "$PBS_JOBFS/${i}_megahit" \
+        --out-prefix "${i}" \
+        --min-contig-len 300
+    ## Rename contigs and save directly to permanent Lustre storage
+    sed "s/>k/>${i}_k/g" "$PBS_JOBFS/${i}_megahit/${i}.contigs.fa" > "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa"
+    ## Move log file into reports folder
+    mv "$PBS_JOBFS/${i}_megahit/${i}.log" "${prj}/reports/${i}.assembly-report.log"
+    ## Instantly wipe the massive local NVMe jobfs assembly graph for this specific sample
+    rm -rf "$PBS_JOBFS/${i}_megahit"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Extract open reading frames and translations with Prodigal
+    prodigal -i "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa" \
+        -d "${prj}/cache/assemble_nonhost/${i}_nonhost.contigs.orfs_nt.output" \
+        -a "${prj}/cache/assemble_nonhost/${i}_nonhost.contigs.orfs_aa.output" \
+        -p meta -q
+    ## Filter ORFs to be 150nt and 50aa
+    seqtk seq -l0 -L 150 "${prj}/cache/assemble_nonhost/${i}_nonhost.contigs.orfs_nt.output" > "${prj}/assemble_nonhost/${i}_nonhost.contigs.orfs_nt.fa"
+    seqtk seq -l0 -L 50 "${prj}/cache/assemble_nonhost/${i}_nonhost.contigs.orfs_aa.output" > "${prj}/assemble_nonhost/${i}_nonhost.contigs.orfs_aa.fa"
+done < "${prj}/IDs.list"
+
+## Clear cache to reduce storage footprint
+rm -r "${prj}/cache/assemble_nonhost"
+
+## Prepare directories for abundance estimation
+mkdir -p "${prj}/abundance"
+mkdir -p "${prj}/cache/abundance"
+
+while IFS= read -r i; do
+    ## Index contigs with kallisto
+    kallisto index -i "${prj}/cache/abundance/${i}_index" \
+        -T "${prj}/cache/abundance" \
+        "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa"
+    ## Quantify contig abundance using kallisto
+    kallisto quant -i "${prj}/cache/abundance/${i}_index" \
+        -t "${t}" \
+        -o "${prj}/cache/abundance/${i}_kallisto" \
+        "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_1.fastq.gz" \
+        "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_2.fastq.gz" 
+    mv "${prj}/cache/abundance/${i}_kallisto/abundance.tsv" "${prj}/abundance/${i}_kallisto.abundance.tsv"
+    mv "${prj}/cache/abundance/${i}_kallisto/run_info.json" "${prj}/abundance/${i}_kallisto.run_info.json"
+done < "${prj}/IDs.list"
+
+while IFS= read -r i; do
+    ## Index contigs with bowtie2
+    bowtie2-build --threads "${t}" \
+        "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa" \
+        "${prj}/cache/abundance/${i}_nonhost.contigs"
+    ## Map reads directly onto contigs into a compressed BAM
+    bowtie2 -x "${prj}/cache/abundance/${i}_nonhost.contigs" \
+        --end-to-end --no-mixed --no-discordant -q \
+        -p "${bt_threads}" \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_2.fastq.gz" | \
+    samtools sort -@ "${st_threads}" -m "${st_mem}G" -T "${prj}/cache/abundance/${i}_tmp" -o "${prj}/cache/abundance/${i}_nonhost.contigs.remapped.bam" -
+    ## Generate coverage stats from the sorted BAM
+    pileup.sh -Xmx"${pileup_mem}g" t="${t}" \
+        in="${prj}/cache/abundance/${i}_nonhost.contigs.remapped.bam" \
+        out="${prj}/abundance/${i}_nonhost.contigs.remapped.coverage.txt"
+    ## Extract and gz compress the unmapped reads with samtools
+    samtools fastq -n -f 13 -F 256 -@ "${t}" \
+        -1 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_unassembled_1.fastq.gz" \
+        -2 "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_unassembled_2.fastq.gz" \
+        -s /dev/null -0 /dev/null \
+        "${prj}/cache/abundance/${i}_nonhost.contigs.remapped.bam"
+    ## Append unassembled read count to the reporting file
+    seqtk fqchk "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_unassembled_1.fastq.gz" | \
+    awk '$1=="1" {print "unassembled-reads=" $2}' >> "${prj}/reports/${i}.filtering-summary.txt"
+    ## Instantly wipe the massive mapping BAM for this specific sample
+    rm "${prj}/cache/abundance/${i}_nonhost.contigs.remapped.bam"
+done < "${prj}/IDs.list"
+
+## Clear cache to reduce storage footprint
+rm -r "${prj}/cache/abundance"
+
+## Prepare cache directory for kraken2
+mkdir -p "${prj}/cache/kraken2"
+
+while IFS= read -r i; do
+    ## Annotate unassembled reads using kraken2
+    kraken2 --db "${db}/kraken2/pluspf_20240319" \
+        --threads "${t}" \
+        --report "${prj}/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.kraken2.report" \
+        --use-mpa-style \
+        --output "${prj}/cache/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.kraken2.output" \
+        --gzip-compressed \
+        --paired "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_unassembled_1.fastq.gz" \
+        "${prj}/reads/${i}_trimmed_complex_nonrRNA_nonhost_HPRC_unassembled_2.fastq.gz"
+    ## Generate a krona plot for unassembled reads kraken analysis
+    cut -f2,3 "${prj}/cache/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.kraken2.output" > "${prj}/cache/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.krona.input"
+    ktImportTaxonomy "${prj}/cache/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.krona.input" \
+        -o "${prj}/kraken2/${i}.filtered.nonrRNA.nonhost.HPRC.unassembled.kraken2.krona.html" \
+        -tax "${db}/krona/taxonomy_20251010"
+done < "${prj}/IDs.list"
+
+## Remove any stray Krona resource folders safely
+shopt -s nullglob
+for f in "${prj}"/kraken2/*.krona.html.files; do
+    echo "Deleting leftover Krona folder: $f"
+    rm -rf "$f"
+done
+shopt -u nullglob
+
+## Clear cache
+rm -r "${prj}/cache/kraken2"

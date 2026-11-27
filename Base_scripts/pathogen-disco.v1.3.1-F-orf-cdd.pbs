@@ -1,0 +1,43 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-F-orf-cdd
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directory for contig annotation
+mkdir -p "${prj}/annotate"
+
+export BLASTDB="${db2}/blast"
+while IFS= read -r i; do
+    ## Annotate ORF protein sequences from nonhost contigs with rpsblast against cdd db
+    rpsblast -query "${prj}/assemble_nonhost/${i}_nonhost.contigs.orfs_aa.fa" \
+        -db cdd \
+        -evalue 1e-5 \
+        -comp_based_stats 0 \
+        -max_target_seqs 50 \
+        -outfmt "6 qseqid qstart qend sseqid stitle evalue bitscore pident" \
+        -out "${prj}/annotate/${i}_nonhost.contigs.orfs_aa.rpsblast.cdd.output" \
+        -num_threads "${t}"
+done < "${prj}/IDs.list"

@@ -1,0 +1,52 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-C-blast
+#PBS -l walltime=48:00:00
+#PBS -l ncpus=24
+#PBS -l mem=384GB
+#PBS -W umask=022
+#PBS -q hugemem
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## Change into project folder
+cd "${prj}"
+
+## Prepare directory for contig annotation
+mkdir -p "${prj}/annotate"
+
+while IFS= read -r i; do
+    ## Annotate nonhost contigs with amrfinder against amr db
+    amrfinder --nucleotide "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa" \
+        --threads "${t}" \
+        --plus \
+        --database "${db}/amrfinder/latest" \
+        --output "${prj}/annotate/${i}_nonhost.contigs.amrfinder.output"
+done < "${prj}/IDs.list"
+
+export BLASTDB="${db}/core_nt"
+while IFS= read -r i; do
+    ## Annotate nonhost contigs with blast against nt db
+    blastn -query "${prj}/assemble_nonhost/${i}_nonhost.contigs.fa" \
+        -db core_nt \
+        -out "${prj}/annotate/${i}_nonhost.contigs.blastn.nt.output" \
+        -max_target_seqs 50 \
+        -max_hsps 1 \
+        -num_threads "${t}" \
+        -evalue 1e-5 \
+        -outfmt '6 qseqid qlen sseqid stitle pident length evalue bitscore staxids'
+done < "${prj}/IDs.list"

@@ -1,0 +1,83 @@
+#!/bin/bash
+#PBS -P on47
+#PBS -N pathogen-disco.v1.3.1-X-check-sex
+#PBS -l walltime=02:00:00
+#PBS -l ncpus=1
+#PBS -l mem=8GB
+#PBS -W umask=022
+#PBS -q normal
+#PBS -l wd
+#PBS -l storage=scratch/cr81+gdata/cr81+scratch/hk33+gdata/hk33+scratch/xb25+gdata/xb25+scratch/on47+gdata/on47+scratch/ru33+gdata/ru33+scratch/bk56+gdata/bk56
+
+set -euo pipefail
+
+## Prepare environment
+module purge
+source "${HOME}/micromamba/etc/profile.d/mamba.sh"
+micromamba activate "${HOME}/environments/pathogen-disco"
+
+## Source the central configuration file
+if [ -z "${DISCO_CONFIG+x}" ]; then
+    echo "Error: DISCO_CONFIG variable not set. Submit using qsub -v DISCO_CONFIG=/path/to/config.sh"
+    exit 1
+fi
+source "$DISCO_CONFIG"
+
+## ---------------------------------------------------------
+##               Chromosome Variable Check
+## ---------------------------------------------------------
+## Because chromosome accessions change between host species, 
+## we verify that chrX and chrY have been defined in the config.
+if [ -z "${chrX+x}" ] || [ -z "${chrY+x}" ]; then
+    echo "Error: chrX and/or chrY variables not set."
+    echo "Please define them in your DISCO_CONFIG (e.g., chrX=\"NC_010461.5\", chrY=\"NC_010462.3\")"
+    exit 1
+fi
+
+## Change into project folder
+cd "${prj}"
+
+## Ensure reports directory exists
+mkdir -p "${prj}/reports"
+
+## Initialize the Sex Call Summary file in the permanent reports folder
+summary_tsv="${prj}/reports/host.sex-summary.tsv"
+echo -e "Library\tX_Reads\tY_Reads\tX_Y_Ratio\tCalled_Sex" > "${summary_tsv}"
+
+## Calculate sex from the existing host mapping coverage logs
+while IFS= read -r i; do
+    echo "Processing sex check for ${i}..."
+    
+    coverage_log="${prj}/reports/${i}.host-mapping-report.log"
+    
+    if [[ ! -f "$coverage_log" ]]; then
+        echo "Warning: Coverage log for ${i} not found. Skipping..."
+        continue
+    fi
+    
+    # Extract total plus/minus reads for the specified X and Y chromosomes
+    awk -v id="${i}" -v x_id="${chrX}" -v y_id="${chrY}" '
+        BEGIN { FS="\t" }
+        $1 == x_id { x_reads = $7 + $8 }
+        $1 == y_id { y_reads = $7 + $8 }
+        END {
+            # Prevent division by zero for completely clean backgrounds
+            if (y_reads == 0) y_reads = 1; 
+
+            ratio = x_reads / y_reads;
+
+            # Apply the 3.5 threshold
+            if (ratio > 3.5) {
+                sex = "Female"
+            } else {
+                sex = "Male"
+            }
+
+            printf "%s\t%d\t%d\t%.2f\t%s\n", id, x_reads, y_reads, ratio, sex
+        }
+    ' "$coverage_log" >> "${summary_tsv}"
+
+done < "${prj}/IDs.list"
+
+echo "Sex check complete. Results appended to ${summary_tsv}"
+
