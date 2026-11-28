@@ -22,7 +22,7 @@ RUN apt-get update && \
         gawk && \
     rm -rf /var/lib/apt/lists/*
 
-RUN micromamba install -y -n base --strict-channel-priority \
+RUN micromamba install -y -n base --channel-priority flexible \
         -c conda-forge \
         -c bioconda \
         python=3.11 \
@@ -33,7 +33,7 @@ RUN micromamba install -y -n base --strict-channel-priority \
         "minimap2>=2.28" \
         "samtools>=1.19" \
         "bedtools>=2.31.1" \
-        sortmerna=4.3.6 \
+        "sortmerna>=4.3.6,<4.4" \
         barrnap \
         hmmer \
         "seqtk>=1.5" \
