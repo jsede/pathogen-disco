@@ -1,0 +1,9 @@
+mode: "clinical"
+input_type: "rna"
+specimen_class: "sterile"
+host: "Homo_sapiens"
+expected_host_class: "Mammalia"
+allow_partial_batch: false
+stage_core_nt_to_jobfs: false
+rrna_engine: "ribodetector"
+domain_engine: "rpsblast"

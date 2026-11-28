@@ -10,3 +10,4 @@ work/
 .nextflow.log*
 results/
 *.sif
+Example_data/*.fastq.gz

@@ -1,0 +1,3 @@
+sample_id,fastq_1,fastq_2,batch_id,mode,input_type,specimen_class,host,declared_host_name,declared_host_taxid,declared_sex,flowcell_lane,i7_index,i5_index,is_negative_control,is_positive_control,input_dna_rna_ng_ul,read_layout,stub_contig_count
+WILD_DNA_GOOSE_S1,tests/fixtures/stub/reads/wild_dna_goose_s1_R1.fastq.gz,tests/fixtures/stub/reads/wild_dna_goose_s1_R2.fastq.gz,batch_001,wildlife,dna,non_sterile,Anser_anser,Anser_anser,8843,Unknown,L001,GGACTCCT,TAGCGCTC,false,false,15.2,paired_end,3
+WILD_DNA_PIG_S2,tests/fixtures/stub/reads/wild_dna_pig_s2_R1.fastq.gz,tests/fixtures/stub/reads/wild_dna_pig_s2_R2.fastq.gz,batch_001,wildlife,dna,non_sterile,Sus_scrofa,Sus_scrofa,9823,Unknown,L001,TAGGCATG,ACTGAGCG,false,false,14.8,paired_end,3

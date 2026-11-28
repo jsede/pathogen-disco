@@ -1,0 +1,2 @@
+contig_id	flag	coverage	length	hit_source	hit_sseqid	hit_stitle	hit_staxid	hit_bitscore	hit_evalue	hit_s	tpm_tpm
+CLIN_RNA_POS_S1__contig_1	1	24.5	1200	nt	NC_045512.2	Severe acute respiratory syndrome coronavirus 2 isolate Wuhan-Hu-1, complete genome	2697049	2150.0	0.0	Severe acute respiratory syndrome coronavirus 2	4500.0

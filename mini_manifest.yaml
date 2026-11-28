@@ -1,0 +1,200 @@
+schema_version: "2.0"
+manifest_id: "mini_stub_v2.0"
+created_utc: "2026-11-27T00:00:00Z"
+immutable: true
+
+site_root: "tests/fixtures/stub/dbs"
+gadi_project: "on47"
+nextflow_module: "nextflow/25.10.4"
+singularity_module: "singularity"
+singularity_cache_dir: "tests/fixtures/stub/sif_cache"
+required_gadi_storage: []
+
+taxonomy:
+  ncbi_taxdump:
+    path: "${site_root}/taxdump"
+    required_files:
+      - "nodes.dmp"
+      - "names.dmp"
+      - "merged.dmp"
+      - "delnodes.dmp"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+  ictv_vmr:
+    path: "${site_root}/ictv/VMR_MSL39_v4.tsv"
+    version: "MSL39v4"
+
+databases:
+  blast_core_nt:
+    db_prefix: "${site_root}/core_nt/core_nt"
+    path: "${site_root}/core_nt"
+    alias_file: "core_nt.nal"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "direct_gdata"
+
+  diamond_nr:
+    path: "${site_root}/diamond/clustered_nr.dmnd"
+    version: "stub-2024-03"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+    recommended_jobfs_gb: 60.0
+
+  kraken2_pluspfp:
+    path: "${site_root}/kraken2/pluspf_20240319"
+    bracken_kmer_distrib: "${site_root}/kraken2/pluspf_20240319/database150mers.kmer_distrib"
+    required_files:
+      - "hash.k2d"
+      - "opts.k2d"
+      - "taxo.k2d"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "direct_gdata"
+
+  cdd_rpsblast:
+    db_prefix: "${site_root}/cdd/cdd"
+    path: "${site_root}/cdd"
+    required_files:
+      - "cdd.rps"
+      - "cdd.pn"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  metacoxi:
+    bowtie2_prefix: "${site_root}/metacoxi/MetaCOXI"
+    taxonomy_tsv: "${site_root}/metacoxi/MetaCOXI_Taxonomy_Metadata.tsv"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  phix174_ercc92:
+    bowtie2_prefix: "${site_root}/spikeins/phix174_ercc92"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  sortmerna_rrna:
+    refs:
+      - "${site_root}/sortmerna/silva-bac-16s-id90.fasta"
+      - "${site_root}/sortmerna/silva-euk-18s-id95.fasta"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  ribodetector:
+    path: "${site_root}/ribodetector"
+    required_files:
+      - "model_stub.onnx"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  kraken2_silva:
+    path: "${site_root}/kraken2/silva"
+    required_files:
+      - "hash.k2d"
+      - "opts.k2d"
+      - "taxo.k2d"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "direct_gdata"
+
+  kraken2_hprc:
+    path: "${site_root}/kraken2/hprc"
+    required_files:
+      - "hash.k2d"
+      - "opts.k2d"
+      - "taxo.k2d"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "direct_gdata"
+
+  amrfinder:
+    path: "${site_root}/amrfinder"
+    required_files:
+      - "AMRProt.fa"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  univec:
+    fasta_prefix: "${site_root}/univec/UniVec_Core"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  dfam_repeats:
+    dfam_host_repeats_fasta: "${site_root}/qc_screens/dfam_vertebrate_repeats.fa"
+    host_class_proteins_dmnd: "${site_root}/qc_screens/vertebrate_metazoan_proteins.dmnd"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  contaminant_blocklist:
+    fcs_blocklist_tsv: "${site_root}/qc_screens/fcs_contaminated_accessions.tsv"
+    clinical_commensals_tsv: "${site_root}/qc_screens/clinical_commensal_priority_panel.tsv"
+    path: "${site_root}/qc_screens/contaminant_blocklist.tsv"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  pfam_viral_hmms:
+    pfam_hmm: "${site_root}/hmms/Pfam-A.hmm"
+    viral_hallmark_hmm: "${site_root}/hmms/viral_hallmark.hmm"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+  ictv_vmr:
+    path: "${site_root}/ictv/VMR_MSL39_v4.tsv"
+    version: "MSL39v4"
+    approx_size_gb: 0.001
+    stage_to_jobfs_policy: "always"
+
+hosts:
+  Homo_sapiens:
+    host_taxid: 9606
+    assembly: "T2T-CHM13v2.0+IPD-IMGT-HLA-v3.55+MT"
+    accession: "GCF_009914755.1"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/hosts_masked/Homo_sapiens/Homo_sapiens_masked"
+    autosome_panel_bed: "${site_root}/hosts_masked/Homo_sapiens/autosomes.bed"
+    expected_host_class: "Mammalia"
+    sex_system: "XY"
+    chrX: "NC_060947.1"
+    chrY: "NC_060948.1"
+    chrX_nonpar_len_bp: 151000000
+    chrY_nonpar_len_bp: 59000000
+    mito: "NC_012920.1"
+    sex_check_supported: true
+
+  Pteropus_alecto:
+    host_taxid: 9407
+    assembly: "ASM32557v1"
+    accession: "GCF_000325575.1"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/hosts_masked/Pteropus_alecto/Pteropus_alecto_masked"
+    autosome_panel_bed: "${site_root}/hosts_masked/Pteropus_alecto/autosomes.bed"
+    expected_host_class: "Mammalia"
+    sex_check_supported: false
+
+  Anser_anser:
+    host_taxid: 8843
+    assembly: "bAnsAns1.hap1.1"
+    accession: "GCA_964211835.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "${site_root}/hosts_masked/Anser_anser/Anser_anser_masked"
+    autosome_panel_bed: "${site_root}/hosts_masked/Anser_anser/autosomes.bed"
+    expected_host_class: "Aves"
+    sex_system: "ZW"
+    sex_check_supported: false
+
+  Sus_scrofa:
+    host_taxid: 9823
+    assembly: "Sscrofa11.1+IPD-MHC-v3.12"
+    accession: "GCF_000003025.6"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/hosts_masked/Sus_scrofa/Sus_scrofa_masked"
+    autosome_panel_bed: "${site_root}/hosts_masked/Sus_scrofa/autosomes.bed"
+    expected_host_class: "Mammalia"
+    sex_system: "XY"
+    chrX: "NC_010461.5"
+    chrY: "NC_010462.3"
+    sex_check_supported: false
+
+containers:
+  qc: "ghcr.io/jsede/pathogen-disco-qc:2.0.0"
+  assemble: "ghcr.io/jsede/pathogen-disco-assemble:2.0.0"
+  kmer: "ghcr.io/jsede/pathogen-disco-kmer:2.0.0"
+  rrna: "ghcr.io/jsede/pathogen-disco-rrna:2.0.0"
+  align: "ghcr.io/jsede/pathogen-disco-align:2.0.0"
+  core: "ghcr.io/jsede/pathogen-disco-core:2.0.0"
+
+override_reasons: []

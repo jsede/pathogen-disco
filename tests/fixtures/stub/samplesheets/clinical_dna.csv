@@ -1,0 +1,3 @@
+sample_id,fastq_1,fastq_2,batch_id,mode,input_type,specimen_class,host,declared_host_name,declared_host_taxid,declared_sex,flowcell_lane,i7_index,i5_index,is_negative_control,is_positive_control,input_dna_rna_ng_ul,read_layout,stub_contig_count
+CLIN_DNA_POS_S1,tests/fixtures/stub/reads/clin_dna_pos_s1_R1.fastq.gz,tests/fixtures/stub/reads/clin_dna_pos_s1_R2.fastq.gz,batch_001,clinical,dna,sterile,Homo_sapiens,Homo_sapiens,9606,M,L001,TAAGGCGA,GCGATCTA,false,true,18.0,paired_end,3
+CLIN_DNA_NTC,tests/fixtures/stub/reads/clin_dna_ntc_R1.fastq.gz,tests/fixtures/stub/reads/clin_dna_ntc_R2.fastq.gz,batch_001,clinical,dna,sterile,Homo_sapiens,Homo_sapiens,9606,Unknown,L001,CGTACTAG,ATAGAGAG,true,false,0.01,paired_end,0

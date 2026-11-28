@@ -1,0 +1,3 @@
+sample_id	batch_id	flowcell_lane	i7_index	i5_index	is_negative_control	is_positive_control	status	input_dna_rna_ng_ul	raw_read_pairs	specimen_class	declared_host_taxid	declared_host_name	declared_sex
+CLIN_DNA_POS_S1	batch_001	L001	TAAGGCGA	GCGATCTA	false	true	COMPLETED	18.0	2	sterile	9606	Homo_sapiens	M
+CLIN_DNA_NTC	batch_001	L001	CGTACTAG	ATAGAGAG	true	false	COMPLETED	0.01	2	sterile	9606	Homo_sapiens	Unknown

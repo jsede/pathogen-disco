@@ -1,0 +1,9 @@
+mode: "wildlife"
+input_type: "rna"
+specimen_class: "non_sterile"
+host: "Pteropus_alecto"
+expected_host_class: "Mammalia"
+allow_partial_batch: false
+stage_core_nt_to_jobfs: false
+rrna_engine: "ribodetector"
+domain_engine: "rpsblast"

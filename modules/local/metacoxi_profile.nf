@@ -1,0 +1,51 @@
+process METACOXI_PROFILE {
+    tag "${meta.id}"
+    label 'process_medium'
+    label 'container_qc'
+
+    input:
+    tuple val(meta), path(r1), path(r2)
+    val manifest_sha256
+    val manifest_map
+
+    output:
+    tuple val(meta), path("${meta.id}_metacoxi.pileup.tsv"), emit: pileup
+
+    script:
+    def mc_prefix = manifest_map?.databases?.metacoxi?.bowtie2_prefix ?: ''
+    """
+    set -euo pipefail
+    if [ -n "${mc_prefix}" ] && [ -e "${mc_prefix}.1.bt2" ]; then
+        bowtie2 \\
+            -p ${task.cpus} \\
+            --local \\
+            --sensitive \\
+            -x "${mc_prefix}" \\
+            -1 "${r1}" \\
+            -2 "${r2}" \\
+            -S metacoxi.sam 2> metacoxi_bt2.log
+        samtools view -@ ${task.cpus} -bS -F 4 metacoxi.sam > metacoxi.bam
+        pileup.sh in=metacoxi.bam out="${meta.id}_metacoxi.pileup.tsv" overwrite=true
+    else
+        printf "#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n" > "${meta.id}_metacoxi.pileup.tsv"
+    fi
+    """
+
+    stub:
+    def host_name = meta.declared_host_name ?: params.host
+    def is_ntc = meta.is_negative_control ? 1 : 0
+    """
+    set -euo pipefail
+    printf "#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n" > "${meta.id}_metacoxi.pileup.tsv"
+    if [ ${is_ntc} -eq 0 ]; then
+        case "${host_name}" in
+            Homo_sapiens)     ACC="NC_012920_COI" ;;
+            Pteropus_alecto)  ACC="NC_023122_COI" ;;
+            Anser_anser)      ACC="NC_023831_COI" ;;
+            Sus_scrofa)       ACC="NC_000845_COI" ;;
+            *)                ACC="NC_012920_COI" ;;
+        esac
+        printf "%s\\t45.2\\t658\\t0.44\\t98.5\\t648\\t120\\t115\\t0.44\\t44.0\\t5.1\\n" "\${ACC}" >> "${meta.id}_metacoxi.pileup.tsv"
+    fi
+    """
+}

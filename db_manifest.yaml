@@ -1,0 +1,124 @@
+schema_version: "2.0"
+manifest_id: "gadi_on47_v2.0"
+created_utc: "2026-11-27T00:00:00Z"
+immutable: true
+
+site_root: "/g/data/xb25/SiftDx"
+gadi_project: "on47"
+nextflow_module: "nextflow/25.10.4"
+singularity_module: "singularity"
+singularity_cache_dir: "/scratch/on47/$USER/nxf_singularity_cache"
+required_gadi_storage:
+  - "gdata/xb25"
+  - "gdata/on47"
+
+taxonomy:
+  ncbi_taxdump:
+    path: "/g/data/on47/backup-db/taxdump/"
+    required_files:
+      - "nodes.dmp"
+      - "names.dmp"
+      - "merged.dmp"
+      - "delnodes.dmp"
+    approx_size_gb: 0.498
+    stage_to_jobfs_policy: "always"
+    required_gadi_storage:
+      - "gdata/on47"
+
+databases:
+  blast_core_nt:
+    db_prefix: "${site_root}/core_nt/core_nt"
+    path: "${site_root}/core_nt/"
+    alias_file: "core_nt.nal"
+    approx_size_gb: 2300.0
+    stage_to_jobfs_policy: "direct_gdata"
+    required_gadi_storage:
+      - "gdata/xb25"
+
+  diamond_nr:
+    path: "${site_root}/diamond/clustered_nr.dmnd"
+    approx_size_gb: 180.0
+    stage_to_jobfs_policy: "always"
+    recommended_jobfs_gb: 300.0
+    required_gadi_storage:
+      - "gdata/xb25"
+
+  kraken2_pluspfp:
+    path: "${site_root}/kraken2/pluspf_20240319/"
+    approx_size_gb: 92.0
+    stage_to_jobfs_policy: "direct_gdata"
+    recommended_jobfs_gb: 150.0
+    required_gadi_storage:
+      - "gdata/xb25"
+
+  cdd_rpsblast:
+    db_prefix: "/g/data/on47/backup-db/blast/cdd"
+    path: "/g/data/on47/backup-db/blast/"
+    approx_size_gb: 3.6
+    stage_to_jobfs_policy: "always"
+    required_gadi_storage:
+      - "gdata/on47"
+
+  metacoxi:
+    bowtie2_prefix: "${site_root}/bowtie2/metacoxi/MetaCOXI"
+    taxonomy_tsv: "${site_root}/bowtie2/metacoxi/MetaCOXI_Taxonomy_Metadata.tsv"
+    stage_to_jobfs_policy: "always"
+    required_gadi_storage:
+      - "gdata/xb25"
+
+hosts:
+  Homo_sapiens:
+    host_taxid: 9606
+    assembly: "T2T-CHM13v2.0+IPD-IMGT-HLA-v3.55+MT"
+    accession: "GCF_009914755.1"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Homo_sapiens/Homo_sapiens_masked"
+    expected_host_class: "Mammalia"
+    sex_system: "XY"
+    chrX: "NC_060947.1"
+    chrY: "NC_060948.1"
+    chrX_nonpar_len_bp: 151000000
+    chrY_nonpar_len_bp: 59000000
+    mito: "NC_012920.1"
+    sex_check_supported: true
+
+  Pteropus_alecto:
+    host_taxid: 9407
+    assembly: "ASM32557v1"
+    accession: "GCF_000325575.1"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Pteropus_alecto/Pteropus_alecto_masked"
+    expected_host_class: "Mammalia"
+    sex_check_supported: false
+
+  Anser_anser:
+    host_taxid: 8843
+    assembly: "bAnsAns1.hap1.1"
+    accession: "GCA_964211835.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Anser_anser/Anser_anser_masked"
+    expected_host_class: "Aves"
+    sex_system: "ZW"
+    sex_check_supported: false
+
+  Sus_scrofa:
+    host_taxid: 9823
+    assembly: "Sscrofa11.1+IPD-MHC-v3.12"
+    accession: "GCF_000003025.6"
+    fcs_screened: true
+    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Sus_scrofa/Sus_scrofa_masked"
+    expected_host_class: "Mammalia"
+    sex_system: "XY"
+    chrX: "NC_010461.5"
+    chrY: "NC_010462.3"
+    sex_check_supported: false
+
+containers:
+  qc: "ghcr.io/jsede/pathogen-disco-qc:2.0.0"
+  assemble: "ghcr.io/jsede/pathogen-disco-assemble:2.0.0"
+  kmer: "ghcr.io/jsede/pathogen-disco-kmer:2.0.0"
+  rrna: "ghcr.io/jsede/pathogen-disco-rrna:2.0.0"
+  align: "ghcr.io/jsede/pathogen-disco-align:2.0.0"
+  core: "ghcr.io/jsede/pathogen-disco-core:2.0.0"
+
+override_reasons: []

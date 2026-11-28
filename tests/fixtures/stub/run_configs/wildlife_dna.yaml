@@ -1,0 +1,9 @@
+mode: "wildlife"
+input_type: "dna"
+specimen_class: "non_sterile"
+host: "Anser_anser"
+expected_host_class: "Aves"
+allow_partial_batch: false
+stage_core_nt_to_jobfs: false
+rrna_engine: "ribodetector"
+domain_engine: "rpsblast"
