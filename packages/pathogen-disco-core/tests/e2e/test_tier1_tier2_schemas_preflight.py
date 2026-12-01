@@ -124,7 +124,7 @@ def test_t1_f1_02_quarantine_status_and_call_tier_alias_round_trip(tmp_path: Pat
         ]
     )
     assert res.exit_code == 0, res.output
-    report = json.loads((out_dir / "sample_report.json").read_text(encoding="utf-8"))
+    report = json.loads((out_dir / "S1.sample_report.json").read_text(encoding="utf-8"))
     all_calls = report.get("calls", []) + report.get("quarantined_calls", [])
     by_taxid = {c["taxid"]: c for c in all_calls}
     assert by_taxid[746128]["quarantine_status"] == "HOST_EXON_BLEED"
@@ -172,10 +172,10 @@ def test_t1_f1_03_nullable_taxid_and_unresolved_key_round_trip(tmp_path: Path) -
         ]
     )
     assert res.exit_code == 0, res.output
-    report = json.loads((out_dir / "sample_report.json").read_text(encoding="utf-8"))
+    report = json.loads((out_dir / "S_DEL.sample_report.json").read_text(encoding="utf-8"))
     all_calls = report.get("calls", []) + report.get("quarantined_calls", [])
     assert len(all_calls) == 1
-    assert all_calls[0]["taxid"] is None
+    assert all_calls[0].get("taxid") is None
     assert all_calls[0]["unresolved_taxid_key"] == "DELETED:888888"
 
     with (out_dir / "organism_summary.tsv").open("r", encoding="utf-8") as fh:
@@ -215,7 +215,7 @@ def test_t1_f1_04_qc_status_alias_projection(tmp_path: Path) -> None:
         ]
     )
     assert res.exit_code == 0, res.output
-    report = json.loads((out_dir / "sample_report.json").read_text(encoding="utf-8"))
+    report = json.loads((out_dir / "S_QC_ALIAS.sample_report.json").read_text(encoding="utf-8"))
     qc_out = report["qc_status"]
     assert qc_out["ribo_depletion_qc_status"] == "FAIL_RIBO_DEPLETION"
     assert qc_out["called_sex"] == "Undetermined_Low_Depth"

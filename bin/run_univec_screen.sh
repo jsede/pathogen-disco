@@ -30,14 +30,21 @@ if [ ! -e "${UNIVEC_PREFIX}.nhr" ] && [ ! -e "${UNIVEC_PREFIX}.nal" ]; then
     exit 0
 fi
 
+export TMPDIR="${NXF_TASK_WORKDIR:-${PBS_JOBFS:-/tmp}}"
+[ -d "${TMPDIR}" ] || mkdir -p "${TMPDIR}"
 DB_TO_USE="${UNIVEC_PREFIX}"
-if [ -n "${PBS_JOBFS:-}" ] && [ -d "${PBS_JOBFS}" ]; then
+JOBFS_ROOT="${PBS_JOBFS:-${NXF_TASK_WORKDIR:-}}"
+if [ -n "${JOBFS_ROOT}" ] && [ -d "${JOBFS_ROOT}" ]; then
     UNIVEC_DIR="$(dirname "${UNIVEC_PREFIX}")"
     UNIVEC_BASE="$(basename "${UNIVEC_PREFIX}")"
-    check_jobfs_headroom.sh "${PBS_JOBFS}" "${UNIVEC_DIR}" 5
-    mkdir -p "${PBS_JOBFS}/univec"
-    cp -a "${UNIVEC_DIR}/." "${PBS_JOBFS}/univec/"
-    DB_TO_USE="${PBS_JOBFS}/univec/${UNIVEC_BASE}"
+    if command -v check_jobfs_headroom.sh >/dev/null 2>&1; then
+        check_jobfs_headroom.sh "${JOBFS_ROOT}" "${UNIVEC_DIR}" 5
+    elif [ -x "$(dirname "$0")/check_jobfs_headroom.sh" ]; then
+        "$(dirname "$0")/check_jobfs_headroom.sh" "${JOBFS_ROOT}" "${UNIVEC_DIR}" 5
+    fi
+    mkdir -p "${JOBFS_ROOT}/univec"
+    cp -a "${UNIVEC_DIR}/." "${JOBFS_ROOT}/univec/"
+    DB_TO_USE="${JOBFS_ROOT}/univec/${UNIVEC_BASE}"
 fi
 
 blastn -task blastn \
@@ -45,4 +52,4 @@ blastn -task blastn \
     -query "${CONTIGS}" \
     -evalue 1e-5 \
     -num_threads "${THREADS}" \
-    -outfmt "6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore" >> "${OUT_TSV}" || true
+    -outfmt "6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore" >> "${OUT_TSV}"

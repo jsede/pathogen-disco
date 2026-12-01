@@ -1,6 +1,6 @@
 process RPSBLAST_CDD {
     tag "${meta.id}:${chunk_fa.baseName}"
-    label 'process_blast_chunk'
+    label 'process_cdd_chunk'
     label 'container_align'
 
     input:
@@ -19,6 +19,10 @@ process RPSBLAST_CDD {
     def do_stage = (stage_policy == 'always') ? 1 : 0
     """
     set -euo pipefail
+    export TMPDIR="\${NXF_TASK_WORKDIR:-\${PBS_JOBFS:-/tmp}}"
+    [ -d "\${TMPDIR}" ] || mkdir -p "\${TMPDIR}"
+    JOBFS_ROOT="\${PBS_JOBFS:-\${NXF_TASK_WORKDIR:-}}"
+
     OUT="${meta.id}.${chunk_fa.baseName}.cdd.tsv"
     printf "qseqid\\tqstart\\tqend\\tsseqid\\tstitle\\tevalue\\tbitscore\\tpident\\n" > "\${OUT}"
 
@@ -27,11 +31,11 @@ process RPSBLAST_CDD {
     fi
 
     DB_TO_USE="${db_prefix}"
-    if [ ${do_stage} -eq 1 ] && [ -n "\${PBS_JOBFS:-}" ] && [ -d "\${PBS_JOBFS}" ] && [ -n "${db_dir}" ] && [ -d "${db_dir}" ]; then
-        check_jobfs_headroom.sh "\${PBS_JOBFS}" "${db_dir}" 5
-        mkdir -p "\${PBS_JOBFS}/cdd"
-        cp -a "${db_dir}/." "\${PBS_JOBFS}/cdd/"
-        DB_TO_USE="\${PBS_JOBFS}/cdd/\$(basename "${db_prefix}")"
+    if [ ${do_stage} -eq 1 ] && [ -n "\${JOBFS_ROOT}" ] && [ -d "\${JOBFS_ROOT}" ] && [ -n "${db_dir}" ] && [ -d "${db_dir}" ]; then
+        check_jobfs_headroom.sh "\${JOBFS_ROOT}" "${db_dir}" 5
+        mkdir -p "\${JOBFS_ROOT}/cdd"
+        cp -a "${db_dir}/." "\${JOBFS_ROOT}/cdd/"
+        DB_TO_USE="\${JOBFS_ROOT}/cdd/\$(basename "${db_prefix}")"
     fi
 
     rpsblast \\

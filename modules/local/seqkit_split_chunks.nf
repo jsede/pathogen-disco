@@ -10,69 +10,94 @@ process SEQKIT_SPLIT_CHUNKS {
     tuple val(meta), path("chunks_contigs/*.fa"), path("chunks_blastp/*.fa"), path("chunks_blastx/*.fa"), path("chunks_cdd/*.fa"), emit: chunks
 
     script:
+    def blastn_target_arg = (params.blast_chunk_size != null) ? "--target-records ${params.blast_chunk_size}" : "--target-bp ${params.blast_target_bp}"
+    def blastp_target_arg = "--target-records ${(params.diamond_blastp_chunk_size != null) ? params.diamond_blastp_chunk_size : params.diamond_blastp_target_records}"
+    def blastx_target_arg = "--target-records ${(params.diamond_blastx_chunk_size != null) ? params.diamond_blastx_chunk_size : params.diamond_blastx_target_records}"
+    def cdd_target_arg = "--target-records ${(params.cdd_chunk_size != null) ? params.cdd_chunk_size : params.cdd_target_records}"
     """
     set -euo pipefail
     mkdir -p chunks_contigs chunks_blastp chunks_blastx chunks_cdd
 
-    if [ -s "${contigs_fa}" ]; then
-        seqkit split2 -s ${params.blast_chunk_size} -O chunks_contigs -e .fa "${contigs_fa}"
-    else
-        : > chunks_contigs/empty.part_001.fa
-    fi
+    split_fasta_balanced.py \\
+        --in-fasta "${contigs_fa}" \\
+        --out-dir chunks_contigs \\
+        --prefix "${meta.id}.contigs" \\
+        --ext .fa \\
+        ${blastn_target_arg} \\
+        --min-chunks ${params.blast_min_chunks} \\
+        --max-chunks ${params.blast_max_chunks}
 
-    if [ -s "${orfs_aa_fa}" ]; then
-        seqkit split2 -s ${params.diamond_blastp_chunk_size} -O chunks_blastp -e .fa "${orfs_aa_fa}"
-        seqkit split2 -s ${params.cdd_chunk_size} -O chunks_cdd -e .fa "${orfs_aa_fa}"
-    else
-        : > chunks_blastp/empty.part_001.fa
-        : > chunks_cdd/empty.part_001.fa
-    fi
+    split_fasta_balanced.py \\
+        --in-fasta "${orfs_aa_fa}" \\
+        --out-dir chunks_blastp \\
+        --prefix "${meta.id}.orfs_blastp" \\
+        --ext .fa \\
+        ${blastp_target_arg} \\
+        --min-chunks ${params.diamond_blastp_min_chunks} \\
+        --max-chunks ${params.diamond_blastp_max_chunks}
 
-    if [ -s "${low_coding_fa}" ]; then
-        seqkit split2 -s ${params.diamond_blastx_chunk_size} -O chunks_blastx -e .fa "${low_coding_fa}"
-    else
-        : > chunks_blastx/empty.part_001.fa
-    fi
+    split_fasta_balanced.py \\
+        --in-fasta "${orfs_aa_fa}" \\
+        --out-dir chunks_cdd \\
+        --prefix "${meta.id}.orfs_cdd" \\
+        --ext .fa \\
+        ${cdd_target_arg} \\
+        --min-chunks ${params.cdd_min_chunks} \\
+        --max-chunks ${params.cdd_max_chunks}
+
+    split_fasta_balanced.py \\
+        --in-fasta "${low_coding_fa}" \\
+        --out-dir chunks_blastx \\
+        --prefix "${meta.id}.low_coding" \\
+        --ext .fa \\
+        ${blastx_target_arg} \\
+        --min-chunks ${params.diamond_blastx_min_chunks} \\
+        --max-chunks ${params.diamond_blastx_max_chunks}
     """
 
     stub:
+    def blastn_target_arg = (params.blast_chunk_size != null) ? "--target-records ${params.blast_chunk_size}" : "--target-bp ${params.blast_target_bp}"
+    def blastp_target_arg = "--target-records ${(params.diamond_blastp_chunk_size != null) ? params.diamond_blastp_chunk_size : params.diamond_blastp_target_records}"
+    def blastx_target_arg = "--target-records ${(params.diamond_blastx_chunk_size != null) ? params.diamond_blastx_chunk_size : params.diamond_blastx_target_records}"
+    def cdd_target_arg = "--target-records ${(params.cdd_chunk_size != null) ? params.cdd_chunk_size : params.cdd_target_records}"
     """
     set -euo pipefail
     mkdir -p chunks_contigs chunks_blastp chunks_blastx chunks_cdd
-    python3 -c '
-from pathlib import Path
 
-def split_fa(src: Path, out_dir: Path, chunk_size: int) -> None:
-    if not src.exists() or src.stat().st_size == 0:
-        (out_dir / "empty.part_001.fa").write_text("", encoding="utf-8")
-        return
-    records = []
-    hdr = None
-    buf = []
-    for raw in src.read_text(encoding="utf-8").splitlines():
-        s = raw.strip()
-        if not s:
-            continue
-        if s.startswith(">"):
-            if hdr is not None:
-                records.append(hdr + "\\n" + "\\n".join(buf) + "\\n")
-            hdr = s
-            buf = []
-        else:
-            buf.append(s)
-    if hdr is not None:
-        records.append(hdr + "\\n" + "\\n".join(buf) + "\\n")
-    if not records:
-        (out_dir / "empty.part_001.fa").write_text("", encoding="utf-8")
-        return
-    for i in range(0, len(records), max(1, chunk_size)):
-        part_idx = (i // max(1, chunk_size)) + 1
-        (out_dir / f"{src.stem}.part_{part_idx:03d}.fa").write_text("".join(records[i:i+chunk_size]), encoding="utf-8")
+    split_fasta_balanced.py \\
+        --in-fasta "${contigs_fa}" \\
+        --out-dir chunks_contigs \\
+        --prefix "${meta.id}.contigs" \\
+        --ext .fa \\
+        ${blastn_target_arg} \\
+        --min-chunks ${params.blast_min_chunks} \\
+        --max-chunks ${params.blast_max_chunks}
 
-split_fa(Path("${contigs_fa}"), Path("chunks_contigs"), ${params.blast_chunk_size})
-split_fa(Path("${orfs_aa_fa}"), Path("chunks_blastp"), ${params.diamond_blastp_chunk_size})
-split_fa(Path("${low_coding_fa}"), Path("chunks_blastx"), ${params.diamond_blastx_chunk_size})
-split_fa(Path("${orfs_aa_fa}"), Path("chunks_cdd"), ${params.cdd_chunk_size})
-'
+    split_fasta_balanced.py \\
+        --in-fasta "${orfs_aa_fa}" \\
+        --out-dir chunks_blastp \\
+        --prefix "${meta.id}.orfs_blastp" \\
+        --ext .fa \\
+        ${blastp_target_arg} \\
+        --min-chunks ${params.diamond_blastp_min_chunks} \\
+        --max-chunks ${params.diamond_blastp_max_chunks}
+
+    split_fasta_balanced.py \\
+        --in-fasta "${orfs_aa_fa}" \\
+        --out-dir chunks_cdd \\
+        --prefix "${meta.id}.orfs_cdd" \\
+        --ext .fa \\
+        ${cdd_target_arg} \\
+        --min-chunks ${params.cdd_min_chunks} \\
+        --max-chunks ${params.cdd_max_chunks}
+
+    split_fasta_balanced.py \\
+        --in-fasta "${low_coding_fa}" \\
+        --out-dir chunks_blastx \\
+        --prefix "${meta.id}.low_coding" \\
+        --ext .fa \\
+        ${blastx_target_arg} \\
+        --min-chunks ${params.diamond_blastx_min_chunks} \\
+        --max-chunks ${params.diamond_blastx_max_chunks}
     """
 }

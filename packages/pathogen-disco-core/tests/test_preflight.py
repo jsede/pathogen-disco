@@ -59,6 +59,11 @@ def _create_valid_manifest_fixture(
     meta_tsv = metacoxi_dir / "MetaCOXI_Taxonomy_Metadata.tsv"
     meta_tsv.write_text("Accession\tSpecies\n", encoding="utf-8")
 
+    hosts_dir = db_root / "hosts"
+    hosts_dir.mkdir(parents=True, exist_ok=True)
+    (hosts_dir / "human.1.bt2").write_bytes(b"BT2")
+    (hosts_dir / "bat.1.bt2").write_bytes(b"BT2")
+
     manifest_dict = {
         "schema_version": "2.0",
         "manifest_id": "test_manifest_v2",
@@ -123,7 +128,7 @@ def _create_valid_manifest_fixture(
                 "sex_check_supported": True,
             },
             "Pteropus_alecto": {
-                "host_taxid": 9407,
+                "host_taxid": 9402,
                 "assembly": "ASM32557v1",
                 "accession": "GCF_000325575.1",
                 "fcs_screened": True,
@@ -749,3 +754,139 @@ def test_preflight_regression_dict_sha256_manifest_dir(tmp_path: Path) -> None:
     assert cli_report.exists()
     cli_payload = json.loads(cli_report.read_text(encoding="utf-8"))
     assert any("not a regular file" in e for e in cli_payload["errors"])
+
+
+def test_preflight_m1a_host_indexes_bom_and_optional_db_skip_provenance(tmp_path: Path) -> None:
+    """M1a: declared-host .bt2/.bt2l disk checks, wildlife human index check, BOM CSV, and *_SKIPPED_NO_DB."""
+    manifest_path = _create_valid_manifest_fixture(tmp_path)
+    fq1 = tmp_path / "reads" / "S1_R1.fastq.gz"
+    fq2 = tmp_path / "reads" / "S1_R2.fastq.gz"
+    _write_gz_fastq(fq1)
+    _write_gz_fastq(fq2)
+
+    # 1. UTF-8 BOM samplesheet & space-separated host name pass; all 5 optional DBs emit *_SKIPPED_NO_DB
+    bom_sheet = tmp_path / "bom_samplesheet.csv"
+    bom_sheet.write_bytes(
+        b"\xef\xbb\xbf"
+        + (
+            "sample_id,fastq_1,fastq_2,flowcell_lane,i7_index,i5_index,is_negative_control,declared_host_name,declared_host_taxid\n"
+            f"W1,{fq1},{fq2},L001,AAAA,CCCC,false,Pteropus alecto,9402\n"
+            f"NTC1,{fq1},{fq2},L001,GGGG,TTTT,true,Pteropus_alecto,9402\n"
+        ).encode()
+    )
+    bom_cfg = tmp_path / "bom_cfg.yaml"
+    bom_cfg.write_bytes(b"\xef\xbb\xbf" + b"mode: wildlife\ninput_type: rna\nhost: Homo_sapiens\n")
+    rep_path = tmp_path / "m1a_rep.json"
+    prov_path = tmp_path / "m1a_prov.json"
+    code, rep = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=manifest_path,
+        run_config_path=bom_cfg,
+        out_report=rep_path,
+        out_provenance=prov_path,
+    )
+    assert code == 0, rep["errors"]
+    expected_skips = [
+        "SPIKEIN_SCREEN_SKIPPED_NO_DB",
+        "KRAKEN2_RRNA_SKIPPED_NO_DB",
+        "AMRFINDER_SKIPPED_NO_DB",
+        "UNIVEC_SCREEN_SKIPPED_NO_DB",
+        "REPEAT_SCREEN_SKIPPED_NO_DB",
+    ]
+    assert rep["skipped_optional_dbs"] == expected_skips
+    opt_check = next(c for c in rep["checks"] if c["name"] == "optional_databases")
+    assert opt_check["status"] == "SKIP"
+    assert opt_check["details"]["skipped_flags"] == expected_skips
+    prov = ProvenanceBundle.model_validate_json(prov_path.read_text(encoding="utf-8"))
+    assert prov.skipped_optional_dbs == expected_skips
+
+    # 2. .1.bt2l (large Bowtie2 index) passes host validation
+    (tmp_path / "dbs" / "hosts" / "bat.1.bt2").unlink()
+    (tmp_path / "dbs" / "hosts" / "bat.1.bt2l").write_bytes(b"BT2L")
+    code_bt2l, rep_bt2l = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=manifest_path,
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.RNA,
+        host="Homo_sapiens",
+        out_report=tmp_path / "bt2l_rep.json",
+        out_provenance=tmp_path / "bt2l_prov.json",
+    )
+    assert code_bt2l == 0, rep_bt2l["errors"]
+
+    # 3. Missing declared host .1.bt2/.1.bt2l fails loudly even when --host is Homo_sapiens
+    (tmp_path / "dbs" / "hosts" / "bat.1.bt2l").unlink()
+    code_no_bat, rep_no_bat = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=manifest_path,
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.RNA,
+        host="Homo_sapiens",
+        out_report=tmp_path / "nobat_rep.json",
+        out_provenance=tmp_path / "nobat_prov.json",
+    )
+    assert code_no_bat == 1
+    assert any("Bowtie2 index missing or empty" in e for e in rep_no_bat["errors"])
+
+    # 4. Wildlife mode fails loudly if Homo_sapiens Bowtie2 index is missing even when --host is Pteropus_alecto
+    (tmp_path / "dbs" / "hosts" / "bat.1.bt2").write_bytes(b"BT2")
+    (tmp_path / "dbs" / "hosts" / "human.1.bt2").unlink()
+    code_no_hum, rep_no_hum = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=manifest_path,
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.RNA,
+        host="Pteropus_alecto",
+        out_report=tmp_path / "nohum_rep.json",
+        out_provenance=tmp_path / "nohum_prov.json",
+    )
+    assert code_no_hum == 1
+    assert any("Homo_sapiens Bowtie2 index" in e for e in rep_no_hum["errors"])
+
+    # 5. Misconfigured optional DB (non-empty path missing on disk) still fails preflight loudly
+    (tmp_path / "dbs" / "hosts" / "human.1.bt2").write_bytes(b"BT2")
+    manifest_data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["databases"]["amrfinder"] = {"path": "/nonexistent/amrfinder_dir"}
+    bad_opt_manifest = tmp_path / "bad_opt_manifest.yaml"
+    bad_opt_manifest.write_text(yaml.safe_dump(manifest_data), encoding="utf-8")
+    code_bad_opt, rep_bad_opt = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=bad_opt_manifest,
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.RNA,
+        host="Homo_sapiens",
+        out_report=tmp_path / "badopt_rep.json",
+        out_provenance=tmp_path / "badopt_prov.json",
+    )
+    assert code_bad_opt == 1
+    assert any("amrfinder" in e for e in rep_bad_opt["errors"])
+
+    # 6. Optional DBs configured solely via univec.bowtie2_prefix or dfam_repeats.host_class_proteins_dmnd
+    #    are recognized as configured (not emitted as *_SKIPPED_NO_DB).
+    univec_bt2 = tmp_path / "dbs" / "univec_bt2"
+    (tmp_path / "dbs" / "univec_bt2.1.bt2").write_bytes(b"BT2")
+    host_dmnd = tmp_path / "dbs" / "host_class.dmnd"
+    host_dmnd.write_bytes(b"DMND")
+    alt_opt_data = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    alt_opt_data["databases"]["univec"] = {"bowtie2_prefix": str(univec_bt2)}
+    alt_opt_data["databases"]["dfam_repeats"] = {"host_class_proteins_dmnd": str(host_dmnd)}
+    alt_opt_manifest = tmp_path / "alt_opt_manifest.yaml"
+    alt_opt_manifest.write_text(yaml.safe_dump(alt_opt_data), encoding="utf-8")
+
+    code_alt_opt, rep_alt_opt = run_preflight(
+        samplesheet=bom_sheet,
+        manifest_path=alt_opt_manifest,
+        mode=RunMode.WILDLIFE,
+        input_type=InputType.RNA,
+        host="Homo_sapiens",
+        out_report=tmp_path / "altopt_rep.json",
+        out_provenance=tmp_path / "altopt_prov.json",
+    )
+    assert code_alt_opt == 0, rep_alt_opt["errors"]
+    assert "UNIVEC_SCREEN_SKIPPED_NO_DB" not in rep_alt_opt["skipped_optional_dbs"]
+    assert "REPEAT_SCREEN_SKIPPED_NO_DB" not in rep_alt_opt["skipped_optional_dbs"]
+    assert rep_alt_opt["skipped_optional_dbs"] == [
+        "SPIKEIN_SCREEN_SKIPPED_NO_DB",
+        "KRAKEN2_RRNA_SKIPPED_NO_DB",
+        "AMRFINDER_SKIPPED_NO_DB",
+    ]

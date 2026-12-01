@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -140,7 +141,9 @@ def _infer_sample_id_from_path(path: Path) -> str:
     return path.stem
 
 
-def _load_taxon_summary_file(path: Path) -> tuple[str | None, list[TaxonSummaryCall]]:
+def _load_taxon_summary_file(
+    path: Path,
+) -> tuple[str | None, list[TaxonSummaryCall], dict[str, Any] | None]:
     if not path.exists():
         raise FileNotFoundError(f"Taxon summary file not found: {path}")
     if not path.is_file():
@@ -183,16 +186,17 @@ def _load_taxon_summary_file(path: Path) -> tuple[str | None, list[TaxonSummaryC
             _assert_all_floats_finite(call.model_dump(mode="python"), source=path)
             calls.append(call)
         sid = calls[0].sample_id if calls else None
-        return (sid, calls)
+        return (sid, calls, None)
 
     try:
         raw = json.loads(
-            path.read_text(encoding="utf-8"),
+            path.read_text(encoding="utf-8-sig"),
             parse_constant=_reject_nonfinite_json_constant,
         )
     except (ValueError, OSError) as exc:
         raise SchemaValidationError(f"Malformed JSON taxon summary {path}: {exc}") from exc
     sid_hint: str | None = None
+    envelope: dict[str, Any] | None = None
     items: list[dict[str, Any]]
     if isinstance(raw, list):
         if not all(isinstance(x, dict) for x in raw):
@@ -203,16 +207,20 @@ def _load_taxon_summary_file(path: Path) -> tuple[str | None, list[TaxonSummaryC
         if isinstance(sid_val, str) and sid_val.strip():
             sid_hint = sid_val.strip()
         extracted: list[dict[str, Any]] | None = None
+        matched_key: str | None = None
         for key in ("calls", "taxon_calls", "taxon_summaries", "organisms", "results"):
             val = raw.get(key)
             if isinstance(val, list):
                 if not all(isinstance(x, dict) for x in val):
                     raise SchemaValidationError(f"Expected JSON object items for '{key}' in {path}")
                 extracted = [dict(x) for x in val]
+                matched_key = key
                 break
         if extracted is None:
             raise SchemaValidationError(f"Unable to locate taxon calls list in {path}")
         items = extracted
+        envelope = {k: v for k, v in raw.items() if k != matched_key}
+        envelope["_calls_key"] = matched_key or "calls"
     else:
         raise SchemaValidationError(f"Unexpected JSON payload type in {path}")
 
@@ -224,7 +232,7 @@ def _load_taxon_summary_file(path: Path) -> tuple[str | None, list[TaxonSummaryC
         _assert_all_floats_finite(call.model_dump(mode="python"), source=path)
     if sid_hint is None and calls:
         sid_hint = calls[0].sample_id
-    return (sid_hint, calls)
+    return (sid_hint, calls, envelope)
 
 
 def _load_batch_manifest(path: Path, batch_id: str) -> list[BatchManifestRow]:
@@ -239,7 +247,7 @@ def _load_batch_manifest(path: Path, batch_id: str) -> list[BatchManifestRow]:
     if path.suffix.lower() == ".json":
         try:
             loaded = json.loads(
-                path.read_text(encoding="utf-8"),
+                path.read_text(encoding="utf-8-sig"),
                 parse_constant=_reject_nonfinite_json_constant,
             )
         except (ValueError, OSError) as exc:
@@ -252,29 +260,33 @@ def _load_batch_manifest(path: Path, batch_id: str) -> list[BatchManifestRow]:
         has_batch_col = any("batch_id" in row for row in rows_raw)
     else:
         delimiter = "\t" if path.suffix.lower() in {".tsv", ".txt"} else ","
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            fieldnames = [f.strip() for f in (reader.fieldnames or ()) if f is not None]
-            if not fieldnames or "sample_id" not in fieldnames:
-                raise SchemaValidationError(
-                    f"Empty or headerless batch manifest (missing 'sample_id' column) in {path}"
-                )
-            has_batch_col = "batch_id" in fieldnames
-            rows_raw = []
-            for row in reader:
-                if None in row:
-                    raise SchemaValidationError(f"Ragged row in batch manifest {path}")
-                cleaned_row: dict[str, Any] = {}
-                for k, v in row.items():
-                    if k is None:
-                        continue
-                    key = k.strip()
-                    if isinstance(v, str):
-                        cleaned = v.strip()
-                        cleaned_row[key] = cleaned if cleaned != "" else None
-                    else:
-                        cleaned_row[key] = v
-                rows_raw.append(cleaned_row)
+        csv.field_size_limit(max(csv.field_size_limit(), min(sys.maxsize, 2_147_483_647)))
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+                reader = csv.DictReader(handle, delimiter=delimiter)
+                fieldnames = [f.strip() for f in (reader.fieldnames or ()) if f is not None]
+                if not fieldnames or "sample_id" not in fieldnames:
+                    raise SchemaValidationError(
+                        f"Empty or headerless batch manifest (missing 'sample_id' column) in {path}"
+                    )
+                has_batch_col = "batch_id" in fieldnames
+                rows_raw = []
+                for row in reader:
+                    if None in row:
+                        raise SchemaValidationError(f"Ragged row in batch manifest {path}")
+                    cleaned_row: dict[str, Any] = {}
+                    for k, v in row.items():
+                        if k is None:
+                            continue
+                        key = k.strip()
+                        if isinstance(v, str):
+                            cleaned = v.strip()
+                            cleaned_row[key] = cleaned if cleaned != "" else None
+                        else:
+                            cleaned_row[key] = v
+                    rows_raw.append(cleaned_row)
+        except (OSError, csv.Error) as exc:
+            raise SchemaValidationError(f"Failed reading batch manifest {path}: {exc}") from exc
 
     if not rows_raw:
         raise SchemaValidationError(f"Batch manifest contains no sample rows: {path}")
@@ -296,30 +308,34 @@ def _load_ani_matrix(path: Path) -> dict[tuple[int | None, str, str], float]:
     if not path.exists():
         raise FileNotFoundError(f"ANI matrix not found: {path}")
     lookup: dict[tuple[int | None, str, str], float] = {}
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        if reader.fieldnames is None:
-            return lookup
-        for line_no, row in enumerate(reader, start=2):
-            sa = (row.get("sample_a") or "").strip()
-            sb = (row.get("sample_b") or "").strip()
-            raw_ani = (row.get("ani_pct") or row.get("ani") or "").strip()
-            if not sa or not sb or not raw_ani:
-                continue
-            try:
-                ani_val = float(raw_ani)
-            except ValueError as exc:
-                raise SchemaValidationError(
-                    f"Invalid ANI value in {path} at line {line_no}: {raw_ani!r}"
-                ) from exc
-            if not math.isfinite(ani_val):
-                raise SchemaValidationError(
-                    f"Non-finite ANI value in {path} at line {line_no}: {raw_ani!r}"
-                )
-            raw_tid = (row.get("taxid") or "").strip()
-            tid = int(raw_tid) if raw_tid and raw_tid.lstrip("+-").isdigit() else None
-            lookup[(tid, sa, sb)] = ani_val
-            lookup[(tid, sb, sa)] = ani_val
+    csv.field_size_limit(max(csv.field_size_limit(), min(sys.maxsize, 2_147_483_647)))
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            if reader.fieldnames is None:
+                return lookup
+            for line_no, row in enumerate(reader, start=2):
+                sa = (row.get("sample_a") or "").strip()
+                sb = (row.get("sample_b") or "").strip()
+                raw_ani = (row.get("ani_pct") or row.get("ani") or "").strip()
+                if not sa or not sb or not raw_ani:
+                    continue
+                try:
+                    ani_val = float(raw_ani)
+                except ValueError as exc:
+                    raise SchemaValidationError(
+                        f"Invalid ANI value in {path} at line {line_no}: {raw_ani!r}"
+                    ) from exc
+                if not math.isfinite(ani_val):
+                    raise SchemaValidationError(
+                        f"Non-finite ANI value in {path} at line {line_no}: {raw_ani!r}"
+                    )
+                raw_tid = (row.get("taxid") or "").strip()
+                tid = int(raw_tid) if raw_tid and raw_tid.lstrip("+-").isdigit() else None
+                lookup[(tid, sa, sb)] = ani_val
+                lookup[(tid, sb, sa)] = ani_val
+    except (OSError, csv.Error) as exc:
+        raise SchemaValidationError(f"Failed reading ANI matrix {path}: {exc}") from exc
     return lookup
 
 
@@ -345,20 +361,27 @@ def run_batch_qc(
     cfg = config or RunConfig(mode=mode, allow_partial_batch=allow_partial_batch)
 
     calls_by_sample: dict[str, list[TaxonSummaryCall]] = defaultdict(list)
+    envelopes_by_sample: dict[str, dict[str, Any]] = {}
     loaded_taxon_sids: set[str] = set()
     for tpath in taxon_summary_paths:
-        sid_hint, calls = _load_taxon_summary_file(tpath)
+        sid_hint, calls, envelope = _load_taxon_summary_file(tpath)
+        target_sid: str
         if calls:
             for c in calls:
                 calls_by_sample[c.sample_id].append(c)
                 loaded_taxon_sids.add(c.sample_id)
+            target_sid = calls[0].sample_id
         elif sid_hint is not None:
             calls_by_sample.setdefault(sid_hint, [])
             loaded_taxon_sids.add(sid_hint)
+            target_sid = sid_hint
         else:
             inferred = _infer_sample_id_from_path(tpath)
             calls_by_sample.setdefault(inferred, [])
             loaded_taxon_sids.add(inferred)
+            target_sid = inferred
+        if envelope is not None and target_sid not in envelopes_by_sample:
+            envelopes_by_sample[target_sid] = envelope
 
     qc_by_sample: dict[str, QCStatus] = {}
     for qpath in qc_status_paths:
@@ -368,7 +391,7 @@ def run_batch_qc(
             raise SchemaValidationError(f"QC status path is not a regular file: {qpath}")
         try:
             raw_qc = json.loads(
-                qpath.read_text(encoding="utf-8"),
+                qpath.read_text(encoding="utf-8-sig"),
                 parse_constant=_reject_nonfinite_json_constant,
             )
             qc = QCStatus.model_validate(raw_qc)
@@ -387,7 +410,7 @@ def run_batch_qc(
             raise SchemaValidationError(f"Sample context path is not a regular file: {cpath}")
         try:
             raw_ctx = json.loads(
-                cpath.read_text(encoding="utf-8"),
+                cpath.read_text(encoding="utf-8-sig"),
                 parse_constant=_reject_nonfinite_json_constant,
             )
             ctx = SampleContext.model_validate(raw_ctx)
@@ -461,6 +484,9 @@ def run_batch_qc(
 
     for sid in non_ntc_sids:
         for call in calls_by_sample[sid]:
+            if not completed_ntcs:
+                call.batch_ntc_ratio = None
+                continue
             tkey = _taxon_key(call)
             ntc_max = ntc_rpm_max.get(tkey, 0.0)
             if ntc_max > 0.0:
@@ -657,8 +683,6 @@ def run_batch_qc(
             sex_discordances.append(sid)
 
         for call in calls_by_sample[sid]:
-            for flag in qc.qc_flags:
-                _append_unique(call.qc_flags, flag)
             if controls_incomplete:
                 _append_unique(call.decision_trace, "BATCH_CONTROLS_INCOMPLETE")
                 if (
@@ -707,9 +731,20 @@ def run_batch_qc(
             encoding="utf-8",
         )
         for sid in sorted(completed_sids):
+            env = dict(envelopes_by_sample.get(sid) or {})
+            calls_key = str(env.pop("_calls_key", "calls"))
+            if not env:
+                env = {
+                    "sample_id": sid,
+                    "status": "ok" if calls_by_sample[sid] else "no_calls",
+                    "n_contigs": sum(c.n_contigs for c in calls_by_sample[sid]),
+                }
+            else:
+                env.setdefault("sample_id", sid)
+            env[calls_key] = [c.model_dump(mode="json") for c in calls_by_sample[sid]]
             (out_dir / f"{sid}.taxon_summary.json").write_text(
                 json.dumps(
-                    _sanitize_json_value([c.model_dump(mode="json") for c in calls_by_sample[sid]]),
+                    _sanitize_json_value(env),
                     indent=2,
                     sort_keys=False,
                     allow_nan=False,

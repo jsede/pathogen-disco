@@ -11,3 +11,4 @@ work/
 results/
 *.sif
 Example_data/*.fastq.gz
+gadi_test/

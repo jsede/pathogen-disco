@@ -14,10 +14,14 @@ process DIAMOND_BLASTP_NR {
     script:
     def db_entry = manifest_map?.databases?.diamond_nr
     def dmnd_path = db_entry?.path ?: ''
-    def stage_policy = db_entry?.stage_to_jobfs_policy ?: 'always'
+    def stage_policy = db_entry?.stage_to_jobfs_policy ?: 'direct_gdata'
     def do_stage = (stage_policy == 'always') ? 1 : 0
     """
     set -euo pipefail
+    export TMPDIR="\${NXF_TASK_WORKDIR:-\${PBS_JOBFS:-/tmp}}"
+    [ -d "\${TMPDIR}" ] || mkdir -p "\${TMPDIR}"
+    JOBFS_ROOT="\${PBS_JOBFS:-\${NXF_TASK_WORKDIR:-}}"
+
     OUT="${meta.id}.${chunk_fa.baseName}.blastp.tsv"
     printf "qseqid\\tqlen\\tsseqid\\tstitle\\tpident\\tlength\\tqstart\\tqend\\tsstart\\tsend\\tevalue\\tbitscore\\tstaxids\\n" > "\${OUT}"
 
@@ -26,17 +30,24 @@ process DIAMOND_BLASTP_NR {
     fi
 
     DB_TO_USE="${dmnd_path}"
-    if [ ${do_stage} -eq 1 ] && [ -n "\${PBS_JOBFS:-}" ] && [ -d "\${PBS_JOBFS}" ]; then
-        check_jobfs_headroom.sh "\${PBS_JOBFS}" "${dmnd_path}" 20
-        cp -f "${dmnd_path}" "\${PBS_JOBFS}/clustered_nr.dmnd"
-        DB_TO_USE="\${PBS_JOBFS}/clustered_nr.dmnd"
+    if [ ${do_stage} -eq 1 ] && [ -n "\${JOBFS_ROOT}" ] && [ -d "\${JOBFS_ROOT}" ]; then
+        check_jobfs_headroom.sh "\${JOBFS_ROOT}" "${dmnd_path}" 20
+        cp -f "${dmnd_path}" "\${JOBFS_ROOT}/clustered_nr.dmnd"
+        DB_TO_USE="\${JOBFS_ROOT}/clustered_nr.dmnd"
     fi
+
+    DMND_TMP="\${JOBFS_ROOT:-\${TMPDIR}}/diamond_tmp_${meta.id}"
+    mkdir -p "\${DMND_TMP}"
+    trap 'rm -rf "\${DMND_TMP}"' EXIT
 
     diamond blastp \\
         --db "\${DB_TO_USE}" \\
         --query "${chunk_fa}" \\
         --evalue ${params.diamond_evalue} \\
         --max-target-seqs 25 \\
+        --block-size 8 \\
+        -c 1 \\
+        --tmpdir "\${DMND_TMP}" \\
         --threads ${task.cpus} \\
         --outfmt 6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore staxids >> "\${OUT}"
     """

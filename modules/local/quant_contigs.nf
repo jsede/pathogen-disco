@@ -3,12 +3,23 @@ process QUANT_CONTIGS {
     label 'process_medium'
     label 'container_assemble'
 
+    publishDir "${params.outdir}/sequences",
+        pattern: "*.{abundance.tsv,per_base_coverage.tsv.gz}",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
+
+    publishDir "${params.outdir}/alignments",
+        pattern: "*.contigs.{bam,bam.bai}",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() == 'full')
+
     input:
     tuple val(meta), path(contigs_fa), val(n_contigs), path(r1), path(r2), path(fastp_json)
 
     output:
-    tuple val(meta), path("${meta.id}.abundance.tsv")        , emit: abundance
-    tuple val(meta), path("${meta.id}.per_base_coverage.tsv"), emit: per_base_coverage
+    tuple val(meta), path("${meta.id}.abundance.tsv")          , emit: abundance
+    tuple val(meta), path("${meta.id}.per_base_coverage.tsv")  , emit: per_base_coverage
+    tuple val(meta), path("${meta.id}.per_base_coverage.tsv.gz"), emit: per_base_coverage_gz
     tuple val(meta), path("${meta.id}.contigs.bam"), path("${meta.id}.contigs.bam.bai"), emit: bam
 
     script:
@@ -55,6 +66,7 @@ process QUANT_CONTIGS {
             --out-abundance "${meta.id}.abundance.tsv" \\
             --out-coverage "${meta.id}.per_base_coverage.tsv"
     fi
+    pigz -p ${task.cpus} -c "${meta.id}.per_base_coverage.tsv" > "${meta.id}.per_base_coverage.tsv.gz"
     """
 
     stub:
@@ -69,6 +81,7 @@ process QUANT_CONTIGS {
         --stub \\
         --out-abundance "${meta.id}.abundance.tsv" \\
         --out-coverage "${meta.id}.per_base_coverage.tsv"
+    gzip -n -c "${meta.id}.per_base_coverage.tsv" > "${meta.id}.per_base_coverage.tsv.gz"
     : > "${meta.id}.contigs.bam"
     : > "${meta.id}.contigs.bam.bai"
     """

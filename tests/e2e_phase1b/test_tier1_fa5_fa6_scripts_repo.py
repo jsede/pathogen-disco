@@ -264,3 +264,31 @@ def test_t1_fa6_06_no_phase1b_docker_push_or_gadi_qsub_side_effects() -> None:
     assert not stray_sifs, f"Stray .sif images found in repo root: {stray_sifs}"
     assert not (REPO_ROOT / "work").exists(), f"Stray work/ directory in repo root: {REPO_ROOT / 'work'}"
     assert not stray_logs, f"Stray .nextflow.log* files in repo root: {stray_logs}"
+
+
+def test_t1_fa6_07_gitignore_script_permissions_and_bash_syntax() -> None:
+    """T1-FA6-07: gadi_test/ is git-ignored, bin/* & scripts/* are executable (0755), and all .sh pass bash -n."""
+    ig_proc = subprocess.run(
+        ["git", "check-ignore", "gadi_test/"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert ig_proc.returncode == 0, f"gadi_test/ is not git-ignored: {ig_proc.stderr}"
+
+    for folder in (REPO_ROOT / "bin", REPO_ROOT / "scripts"):
+        for item in sorted(folder.iterdir()):
+            if item.is_file():
+                mode = item.stat().st_mode & 0o777
+                assert (mode & 0o111) == 0o111, f"Script {item} is not executable (mode={oct(mode)})"
+                if item.suffix == ".sh":
+                    syn = subprocess.run(
+                        ["bash", "-n", str(item)],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    assert syn.returncode == 0, f"bash -n failed on {item}:\n{syn.stderr}"

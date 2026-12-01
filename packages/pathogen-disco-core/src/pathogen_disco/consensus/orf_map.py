@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import gzip
+import io
 import math
 import re
 from dataclasses import dataclass
@@ -532,32 +534,36 @@ def run_build_orf_map(
 
     if out_parquet is not None:
         out_parquet.parent.mkdir(parents=True, exist_ok=True)
-        df.write_parquet(out_parquet)
+        df.write_parquet(out_parquet, compression="zstd", compression_level=6)
 
     if out_tsv is not None:
         out_tsv.parent.mkdir(parents=True, exist_ok=True)
-        with out_tsv.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
-            writer.writerow(ORF_MAP_FULL_COLS)
-            for row in rows:
-                writer.writerow(
-                    [
-                        row["orf_id"],
-                        row["prodigal_id"],
-                        row["parent_contig"],
-                        row["orf_number"],
-                        row["start"],
-                        row["end"],
-                        row["strand"],
-                        row["nt_length"],
-                        row["aa_length_est"],
-                        "yes" if row["retained_for_diamond"] else "no",
-                        row["caller"],
-                        row["score"],
-                        "true" if row["has_internal_stop"] else "false",
-                        row["internal_stop_count"],
-                    ]
-                )
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+        writer.writerow(ORF_MAP_FULL_COLS)
+        for row in rows:
+            writer.writerow(
+                [
+                    row["orf_id"],
+                    row["prodigal_id"],
+                    row["parent_contig"],
+                    row["orf_number"],
+                    row["start"],
+                    row["end"],
+                    row["strand"],
+                    row["nt_length"],
+                    row["aa_length_est"],
+                    "yes" if row["retained_for_diamond"] else "no",
+                    row["caller"],
+                    row["score"],
+                    "true" if row["has_internal_stop"] else "false",
+                    row["internal_stop_count"],
+                ]
+            )
+        if out_tsv.suffix.lower() == ".gz":
+            out_tsv.write_bytes(gzip.compress(buf.getvalue().encode("utf-8"), mtime=0))
+        else:
+            out_tsv.write_text(buf.getvalue(), encoding="utf-8")
 
     return df
 

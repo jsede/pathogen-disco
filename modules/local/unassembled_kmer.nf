@@ -13,15 +13,20 @@ process UNASSEMBLED_KMER {
 
     script:
     def k2_db = manifest_map?.databases?.kraken2_pluspfp?.path ?: ''
-    def bracken_kmer = manifest_map?.databases?.kraken2_pluspfp?.bracken_kmer_distrib ?: ''
+    def taxdump_dir = manifest_map?.taxonomy?.ncbi_taxdump?.path ?: ''
     def conf = (meta.input_type == 'rna') ? '0.15' : '0.10'
+    def raw_read_pairs = ((meta?.raw_read_pairs ?: 0) as long)
     """
     set -euo pipefail
-    printf "taxid\\tscientific_name\\tread_pairs\\tdistinct_kmer_positions\\tread_dispersion_kmer_bins\\trpm_total_reads\\n" > "${meta.id}_unasm_candidates.tsv"
+    printf "taxid\\tscientific_name\\tread_pairs\\tdistinct_kmer_positions\\tread_dispersion_kmer_bins\\trpm_total_reads\\treads_sampled_for_verify\\tmean_k2_conf\\tpriority_tier\\tis_tier1_candidate\\n" > "${meta.id}_unasm_candidates.tsv"
     : > "${meta.id}_unasm_candidates.fa"
 
-    READ_LINES=\$(pigz -dc "${unasm_r1}" | wc -l || echo 0)
+    READ_LINES=\$(pigz -dc "${unasm_r1}" | wc -l)
     READ_PAIRS=\$(( READ_LINES / 4 ))
+    DENOM_PAIRS=${raw_read_pairs}
+    if [ "\${DENOM_PAIRS}" -le 0 ]; then
+        DENOM_PAIRS="\${READ_PAIRS}"
+    fi
 
     if [ -n "${k2_db}" ] && [ -e "${k2_db}/hash.k2d" ] && [ "\${READ_PAIRS}" -gt 0 ]; then
         kraken2 \\
@@ -29,36 +34,31 @@ process UNASSEMBLED_KMER {
             --threads ${task.cpus} \\
             --confidence ${conf} \\
             --paired \\
-            --classified-out "${meta.id}_k2_class#.fastq" \\
             --output "${meta.id}_k2_out.tsv" \\
             --report "${meta.id}_k2_report.tsv" \\
-            "${unasm_r1}" "${unasm_r2}" || true
+            "${unasm_r1}" "${unasm_r2}"
 
-        if [ -s "${meta.id}_k2_class_1.fastq" ]; then
-            seqtk seq -A "${meta.id}_k2_class_1.fastq" > class_raw.fa
-            vsearch --derep_fulllength class_raw.fa --output "${meta.id}_unasm_candidates.fa" --sizeout || cp class_raw.fa "${meta.id}_unasm_candidates.fa"
+        TAXDUMP_ARGS=()
+        if [ -n "${taxdump_dir}" ] && [ -d "${taxdump_dir}" ]; then
+            TAXDUMP_ARGS=(--taxdump-dir "${taxdump_dir}")
         fi
 
-        if [ -n "${bracken_kmer}" ] && [ -s "${bracken_kmer}" ] && [ -s "${meta.id}_k2_report.tsv" ]; then
-            bracken -d "${k2_db}" -i "${meta.id}_k2_report.tsv" -o "${meta.id}_bracken.tsv" -r 150 -l S -t 3 || true
-        fi
-
-        if [ -s "${meta.id}_k2_report.tsv" ]; then
-            gawk -F'\\t' -v tot="\${READ_PAIRS}" '
-                \$4 == "S" && \$2 + 0 >= 3 && \$5 + 0 > 2 {
-                    gsub(/^[ \\t]+/, "", \$6);
-                    rpm = (tot > 0) ? (\$2 / tot) * 1000000.0 : 0.0;
-                    printf "%s\\t%s\\t%d\\t%d\\t%d\\t%.4f\\n", \$5, \$6, \$2, (\$2 * 30), 3, rpm;
-                }
-            ' "${meta.id}_k2_report.tsv" >> "${meta.id}_unasm_candidates.tsv"
-        fi
+        select_unasm_verify_reads.py \\
+            --k2-out "${meta.id}_k2_out.tsv" \\
+            --k2-report "${meta.id}_k2_report.tsv" \\
+            --r1 "${unasm_r1}" \\
+            \${TAXDUMP_ARGS[@]+"\${TAXDUMP_ARGS[@]}"} \\
+            --total-read-pairs "\${DENOM_PAIRS}" \\
+            --max-reads ${params.unasm_verify_max_reads} \\
+            --out-tsv "${meta.id}_unasm_candidates.tsv" \\
+            --out-fa "${meta.id}_unasm_candidates.fa"
     fi
     """
 
     stub:
     """
     set -euo pipefail
-    printf "taxid\\tscientific_name\\tread_pairs\\tdistinct_kmer_positions\\tread_dispersion_kmer_bins\\trpm_total_reads\\n" > "${meta.id}_unasm_candidates.tsv"
+    printf "taxid\\tscientific_name\\tread_pairs\\tdistinct_kmer_positions\\tread_dispersion_kmer_bins\\trpm_total_reads\\treads_sampled_for_verify\\tmean_k2_conf\\tpriority_tier\\tis_tier1_candidate\\n" > "${meta.id}_unasm_candidates.tsv"
     : > "${meta.id}_unasm_candidates.fa"
     """
 }

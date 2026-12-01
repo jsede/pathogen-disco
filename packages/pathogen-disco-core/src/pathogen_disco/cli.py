@@ -16,6 +16,7 @@ from pathogen_disco.accounting.gadi_su import run_accounting
 from pathogen_disco.consensus.batch_qc import run_batch_qc
 from pathogen_disco.consensus.decision_engine import run_consensus
 from pathogen_disco.consensus.orf_map import run_build_orf_map
+from pathogen_disco.consensus.query_hits import query_hits
 from pathogen_disco.consensus.shadow_audit import run_shadow_audit
 from pathogen_disco.preflight.checks import run_preflight
 from pathogen_disco.qc import run_qc_host
@@ -23,6 +24,7 @@ from pathogen_disco.reporting.exporter import run_report
 from pathogen_disco.schemas.config import InputType, RunConfig, RunMode, SpecimenClass
 from pathogen_disco.schemas.evidence import SchemaValidationError
 from pathogen_disco.schemas.manifest import HostSpec
+from pathogen_disco.schemas.reports import ContigDecisionsMode
 
 app = typer.Typer(
     name="pathogen-disco",
@@ -367,6 +369,51 @@ def build_orf_map_cmd(
         )
 
 
+def _load_tier1_watchlist_file(path: Path | None) -> list[int] | None:
+    if path is None:
+        return None
+    if not path.exists():
+        raise FileNotFoundError(f"Tier-1 watchlist file not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"Tier-1 watchlist path is not a regular file: {path}")
+    if path.suffix.lower() in {".yaml", ".yml", ".json"}:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, dict):
+            entries = loaded.get("entries")
+            if isinstance(entries, list):
+                return [
+                    int(e["taxid"])
+                    for e in entries
+                    if isinstance(e, dict) and e.get("taxid") is not None
+                ]
+            wl = loaded.get("tier1_watchlist")
+            if isinstance(wl, dict) and isinstance(wl.get("entries"), list):
+                return [
+                    int(e["taxid"])
+                    for e in wl["entries"]
+                    if isinstance(e, dict) and e.get("taxid") is not None
+                ]
+        elif isinstance(loaded, list):
+            out_ids: list[int] = []
+            for item in loaded:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    out_ids.append(item)
+                elif isinstance(item, dict) and item.get("taxid") is not None:
+                    out_ids.append(int(item["taxid"]))
+            return out_ids
+        raise ValueError(f"Unrecognized structured Tier-1 watchlist format in {path}")
+    taxids: list[int] = []
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        first_tok = line.split()[0].split(",")[0].strip()
+        if first_tok.lower() in {"taxid", "taxon_id"}:
+            continue
+        taxids.append(int(first_tok))
+    return taxids
+
+
 @app.command("consensus")
 def consensus_cmd(
     sample_id: Annotated[str, typer.Option("--sample-id", help="Sample identifier.")],
@@ -391,13 +438,50 @@ def consensus_cmd(
         Path | None,
         typer.Option("--ictv-vmr", help="Optional ICTV VMR table."),
     ] = None,
+    manifest: Annotated[
+        Path | None,
+        typer.Option("--manifest", "--db-manifest", help="Optional DatabaseManifest YAML/JSON."),
+    ] = None,
+    tier1_watchlist: Annotated[
+        Path | None,
+        typer.Option(
+            "--tier1-watchlist", help="Optional Tier-1 TaxID watchlist file (TXT/TSV/YAML/JSON)."
+        ),
+    ] = None,
+    cdd_id_table: Annotated[
+        Path | None,
+        typer.Option("--cdd-id-table", help="Optional NCBI cddid_all.tbl[.gz] mapping table."),
+    ] = None,
     blast: Annotated[
         list[Path] | None,
         typer.Option("--blast", help="14-column BLASTn outfmt 6 path (repeatable)."),
     ] = None,
     diamond: Annotated[
         list[Path] | None,
-        typer.Option("--diamond", help="13-column DIAMOND outfmt 6 path (repeatable)."),
+        typer.Option(
+            "--diamond",
+            help="13-column DIAMOND outfmt 6 path (repeatable; auto-classified as blastp or blastx).",
+        ),
+    ] = None,
+    diamond_blastp: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--diamond-blastp", help="13-column DIAMOND blastp outfmt 6 path (repeatable)."
+        ),
+    ] = None,
+    diamond_blastx: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--diamond-blastx", help="13-column DIAMOND blastx outfmt 6 path (repeatable)."
+        ),
+    ] = None,
+    contigs: Annotated[
+        Path | None,
+        typer.Option(
+            "--contigs",
+            "--contigs-fasta",
+            help="Assembled contigs FASTA for viral/pathogen contig extraction.",
+        ),
     ] = None,
     orf_map: Annotated[
         Path | None,
@@ -467,6 +551,7 @@ def consensus_cmd(
     """Run deterministic weighted TaxID-DAG LCA consensus and artifact guards."""
     with _cli_error_boundary():
         loaded_config = _load_optional_run_config(config)
+        loaded_wl = _load_tier1_watchlist_file(tier1_watchlist)
         run_consensus(
             sample_id=sample_id,
             mode=mode,
@@ -477,6 +562,9 @@ def consensus_cmd(
             ictv_vmr=ictv_vmr,
             blast_paths=blast or [],
             diamond_paths=diamond or [],
+            diamond_blastp_paths=diamond_blastp or [],
+            diamond_blastx_paths=diamond_blastx or [],
+            contigs_path=contigs,
             orf_map_path=orf_map,
             cdd_paths=cdd or [],
             amrfinder_path=amrfinder,
@@ -493,6 +581,9 @@ def consensus_cmd(
             nonhost_read_pairs=nonhost_read_pairs,
             config=loaded_config,
             out_dir=out_dir,
+            manifest_path=manifest,
+            tier1_watchlist_taxids=loaded_wl,
+            cdd_id_table_path=cdd_id_table,
         )
 
 
@@ -580,12 +671,27 @@ def report_cmd(
         Path | None,
         typer.Option("--provenance", help="Frozen provenance.json path."),
     ] = None,
+    batch_qc: Annotated[
+        Path | None,
+        typer.Option(
+            "--batch-qc",
+            "--batch-qc-summary",
+            help="Optional batch_qc_summary.json path.",
+        ),
+    ] = None,
+    contig_decisions_mode: Annotated[
+        ContigDecisionsMode,
+        typer.Option(
+            "--contig-decisions-mode",
+            help="Contig decisions embedded in sample_report.json (none | featured | all).",
+        ),
+    ] = ContigDecisionsMode.FEATURED,
     out_dir: Annotated[
         Path,
         typer.Option("--out-dir", help="Output directory for HTML/JSON/TSV reports."),
     ] = Path("report_out"),
 ) -> None:
-    """Export minimalist light-mode Arial HTML, JSON, TSV, and provenance reports."""
+    """Export minimalist light-mode Arial HTML, JSON, cohort dashboard, and TSV reports."""
     with _cli_error_boundary():
         run_report(
             taxon_summary_paths=taxon_summaries or [],
@@ -593,7 +699,9 @@ def report_cmd(
             qc_status_paths=qc_statuses or [],
             sample_context_paths=sample_contexts or [],
             provenance_path=provenance,
+            batch_qc_path=batch_qc,
             out_dir=out_dir,
+            contig_decisions_mode=contig_decisions_mode,
         )
 
 
@@ -660,6 +768,110 @@ def shadow_audit_cmd(
             sample_id=sample_id,
             out_dir=out_dir,
         )
+
+
+@app.command("query-hits")
+def query_hits_cmd(
+    contig: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--contig",
+            help="Target contig ID (repeatable; resolves split daughters to parent contig).",
+        ),
+    ] = None,
+    taxon: Annotated[
+        str | None,
+        typer.Option(
+            "--taxon",
+            help="Case-insensitive substring match against final_name/ictv_binomial/subgenus in contig_calls.",
+        ),
+    ] = None,
+    taxid: Annotated[
+        int | None,
+        typer.Option(
+            "--taxid",
+            help="NCBI TaxID filter (matches contig_calls.final_taxid or evidence staxids).",
+        ),
+    ] = None,
+    evidence_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--evidence-dir",
+            help="Results/evidence/consensus directory for auto-discovery.",
+        ),
+    ] = None,
+    blastn: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--blastn", "--blast", help="BLASTn evidence Parquet/TSV/TSV.GZ (repeatable)."
+        ),
+    ] = None,
+    blastp: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--blastp",
+            "--diamond-blastp",
+            help="DIAMOND blastp evidence Parquet/TSV/TSV.GZ (repeatable).",
+        ),
+    ] = None,
+    blastx: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--blastx",
+            "--diamond-blastx",
+            help="DIAMOND blastx evidence Parquet/TSV/TSV.GZ (repeatable).",
+        ),
+    ] = None,
+    cdd: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--cdd",
+            "--rpsblast-cdd",
+            help="CDD rpsblast evidence Parquet/TSV/TSV.GZ (repeatable).",
+        ),
+    ] = None,
+    contig_calls: Annotated[
+        Path | None,
+        typer.Option("--contig-calls", help="Optional contig_calls.parquet/tsv/tsv.gz path."),
+    ] = None,
+    orf_map: Annotated[
+        Path | None,
+        typer.Option("--orf-map", help="Optional orf_map.parquet/tsv/tsv.gz path."),
+    ] = None,
+    db: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--db",
+            help="DB filter: all|blastn|blastp|blastx|cdd (repeatable or comma-separated).",
+        ),
+    ] = None,
+    output_format: Annotated[
+        str,
+        typer.Option("--format", help="Output format: table | json | tsv."),
+    ] = "table",
+    limit: Annotated[
+        int,
+        typer.Option("--limit", help="Maximum rows to emit (0 = unlimited)."),
+    ] = 50,
+) -> None:
+    """Query BLASTn, DIAMOND, and CDD alignment hits by contig, taxon, or taxid."""
+    with _cli_error_boundary():
+        _rows, rendered = query_hits(
+            contigs=contig or [],
+            taxon=taxon,
+            taxid=taxid,
+            evidence_dir=evidence_dir,
+            blastn_paths=blastn or [],
+            blastp_paths=blastp or [],
+            blastx_paths=blastx or [],
+            cdd_paths=cdd or [],
+            contig_calls_path=contig_calls,
+            orf_map_path=orf_map,
+            db=db,
+            output_format=output_format,
+            limit=limit,
+        )
+    typer.echo(rendered, nl=False)
 
 
 if __name__ == "__main__":

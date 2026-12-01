@@ -137,6 +137,7 @@ def test_t1_fa1_02_stub_run_clinical_rna_completes_all_outputs(tmp_path: Path) -
         "batch_qc_summary.json",
         "*sample_report.json",
         "*sample_report.html",
+        "cohort_report.html",
         "cohort_summary.tsv",
         "organism_summary.tsv",
     )
@@ -202,12 +203,14 @@ def test_t1_fa1_04_scatter_gather_group_tuple_and_collect_barrier(tmp_path: Path
     )
     consensus_nodes = dag_nodes_for_role(res.dag, "consensus", role_map)
     batch_qc_nodes = dag_nodes_for_role(res.dag, "batch_qc", role_map)
+    report_nodes = dag_nodes_for_role(res.dag, "report", role_map)
     collect_nodes = res.dag.find_nodes(lambda n: n.is_collect)
     group_nodes = res.dag.find_nodes(lambda n: n.is_group_tuple)
 
     assert scatter_nodes, "Expected scatter alignment nodes in dag.dot"
     assert consensus_nodes, "Expected consensus node in dag.dot"
     assert batch_qc_nodes, "Expected batch-qc node in dag.dot"
+    assert report_nodes, "Expected report node in dag.dot"
     assert group_nodes, "Expected groupTuple/groupKey operator node in dag.dot"
     assert collect_nodes, "Expected .collect() synchronization operator node in dag.dot"
 
@@ -216,6 +219,9 @@ def test_t1_fa1_04_scatter_gather_group_tuple_and_collect_barrier(tmp_path: Path
     )
     assert res.dag.paths_pass_through(consensus_nodes, batch_qc_nodes, collect_nodes), (
         "Every path from consensus to batch-qc must pass through a .collect() barrier"
+    )
+    assert res.dag.has_path(batch_qc_nodes, report_nodes), (
+        "Expected directed DAG edge from BATCH_QC to FINAL_REPORT"
     )
 
     consensus_rows = _trace_rows_for_role(res.trace_rows, "consensus", role_map)
@@ -326,8 +332,8 @@ def test_t1_fa1_06_scatter_align_cli_and_outfmt_contracts() -> None:
     assert "samtools collate" in text
     assert "-f 13" in text and "-F 256" in text
 
-    # Canonical contig sort + split2
-    assert "seqkit split2" in text
+    # Canonical contig sort + balanced FASTA splitter
+    assert "split_fasta_balanced.py" in text
     assert "sha256" in text.lower()
 
 

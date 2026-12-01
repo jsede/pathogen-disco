@@ -92,6 +92,65 @@ def _parse_optional_int(value: Any) -> int | None:
     return int(cleaned)
 
 
+def _bowtie2_index_exists(prefix_str: str) -> bool:
+    for ext in (".1.bt2", ".1.bt2l"):
+        candidate = Path(f"{prefix_str}{ext}")
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return True
+    return False
+
+
+_OPTIONAL_SCREEN_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "SPIKEIN_SCREEN_SKIPPED_NO_DB",
+        ("phix174_ercc92", "spikein"),
+        ("bowtie2_prefix", "path", "db_prefix"),
+    ),
+    ("KRAKEN2_RRNA_SKIPPED_NO_DB", ("kraken2_silva", "kraken2_rrna"), ("path",)),
+    ("AMRFINDER_SKIPPED_NO_DB", ("amrfinder",), ("path",)),
+    (
+        "UNIVEC_SCREEN_SKIPPED_NO_DB",
+        ("univec",),
+        ("fasta_prefix", "bowtie2_prefix", "path", "db_prefix"),
+    ),
+    (
+        "REPEAT_SCREEN_SKIPPED_NO_DB",
+        ("dfam_repeats", "repeat_screen"),
+        ("dfam_host_repeats_fasta", "host_class_proteins_dmnd", "path"),
+    ),
+)
+
+
+def _evaluate_optional_databases(
+    manifest: DatabaseManifest | None,
+) -> tuple[list[str], list[str]]:
+    if manifest is None:
+        return [], []
+    skipped: list[str] = []
+    configured: list[str] = []
+    for flag, keys, loc_fields in _OPTIONAL_SCREEN_SPECS:
+        matched_key: str | None = None
+        matched_entry: DatabaseEntry | None = None
+        for key in keys:
+            if key in manifest.databases:
+                matched_key = key
+                matched_entry = manifest.databases[key]
+                break
+        if matched_entry is None:
+            skipped.append(flag)
+            continue
+        has_loc = any(
+            isinstance(getattr(matched_entry, f, None), str)
+            and bool(getattr(matched_entry, f).strip())
+            for f in loc_fields
+        ) or bool(matched_entry.refs)
+        if has_loc and matched_key is not None:
+            configured.append(matched_key)
+        else:
+            skipped.append(flag)
+    return skipped, configured
+
+
 def _prefix_exists(prefix_str: str) -> bool:
     prefix = Path(prefix_str)
     if prefix.exists():
@@ -285,6 +344,10 @@ def _get_git_commit() -> str:
     return "unknown"
 
 
+def _norm_host_key(value: str) -> str:
+    return " ".join(value.strip().lower().replace("_", " ").split())
+
+
 def _resolve_host_spec(
     manifest: DatabaseManifest | None,
     host_name: str | None,
@@ -295,9 +358,9 @@ def _resolve_host_spec(
     if host_name and host_name in manifest.hosts:
         return manifest.hosts[host_name]
     if host_name:
-        lowered = host_name.strip().lower()
+        target_norm = _norm_host_key(host_name)
         for key, spec in manifest.hosts.items():
-            if key.lower() == lowered:
+            if _norm_host_key(key) == target_norm:
                 return spec
     if host_taxid is not None:
         for spec in manifest.hosts.values():
@@ -353,7 +416,7 @@ def run_preflight(
             if run_config_path is not None:
                 if not run_config_path.exists():
                     raise FileNotFoundError(f"Run config file not found: {run_config_path}")
-                loaded = yaml.safe_load(run_config_path.read_text(encoding="utf-8"))
+                loaded = yaml.safe_load(run_config_path.read_text(encoding="utf-8-sig"))
                 if not isinstance(loaded, dict):
                     raise ValueError(f"Run config must be a mapping: {run_config_path}")
                 config_data = dict(loaded)
@@ -430,6 +493,31 @@ def run_preflight(
                         manifest_errors.append(
                             f"HostSpec '{effective_host}' has unresolved placeholder in '{field_name}'"
                         )
+                if not _is_placeholder(
+                    resolved_host.hostile_masked_bowtie2_prefix
+                ) and not _bowtie2_index_exists(resolved_host.hostile_masked_bowtie2_prefix):
+                    manifest_errors.append(
+                        f"HostSpec '{effective_host}' Bowtie2 index missing or empty "
+                        f"(.1.bt2/.1.bt2l): {resolved_host.hostile_masked_bowtie2_prefix}"
+                    )
+
+        if config.mode == RunMode.WILDLIFE:
+            human_spec = _resolve_host_spec(manifest, "Homo_sapiens", 9606)
+            if human_spec is None:
+                manifest_errors.append(
+                    "Wildlife mode requires 'Homo_sapiens' host entry in manifest.hosts "
+                    "for WILDLIFE_HANDLER_CHECK Bowtie2 screening"
+                )
+            elif _is_placeholder(human_spec.hostile_masked_bowtie2_prefix):
+                manifest_errors.append(
+                    "Wildlife mode requires non-placeholder Homo_sapiens "
+                    "hostile_masked_bowtie2_prefix"
+                )
+            elif not _bowtie2_index_exists(human_spec.hostile_masked_bowtie2_prefix):
+                manifest_errors.append(
+                    "Wildlife mode requires Homo_sapiens Bowtie2 index for handler check "
+                    f"(.1.bt2/.1.bt2l): {human_spec.hostile_masked_bowtie2_prefix}"
+                )
 
         if gadi_storage_projects is not None:
             mounted = {
@@ -699,7 +787,7 @@ def run_preflight(
     else:
         delimiter = "\t" if samplesheet.suffix.lower() == ".tsv" else ","
         try:
-            with samplesheet.open("r", encoding="utf-8", newline="") as handle:
+            with samplesheet.open("r", encoding="utf-8-sig", newline="") as handle:
                 reader = csv.DictReader(handle, delimiter=delimiter)
                 if reader.fieldnames is None:
                     samplesheet_errors.append(f"Samplesheet has no header row: {samplesheet}")
@@ -809,7 +897,7 @@ def run_preflight(
 
     if config.mode == RunMode.CLINICAL and effective_host is not None:
         host_spec = _resolve_host_spec(manifest, effective_host)
-        if effective_host.lower() != "homo_sapiens" and (
+        if _norm_host_key(effective_host) != "homo sapiens" and (
             host_spec is None or host_spec.host_taxid != 9606
         ):
             bio_errors.append(
@@ -837,7 +925,7 @@ def run_preflight(
             row_host_taxid = None
 
         if config.mode == RunMode.CLINICAL and not is_ntc:
-            if row_host_name and row_host_name.lower() != "homo_sapiens":
+            if row_host_name and _norm_host_key(row_host_name) != "homo sapiens":
                 bio_errors.append(
                     f"Sample '{sid}': clinical mode forbids non-human declared_host_name='{row_host_name}'"
                 )
@@ -845,6 +933,43 @@ def run_preflight(
                 bio_errors.append(
                     f"Sample '{sid}': clinical mode forbids non-human declared_host_taxid={row_host_taxid}"
                 )
+
+        if manifest is not None and (row_host_name is not None or row_host_taxid is not None):
+            row_host_spec: HostSpec | None = None
+            if row_host_name is not None and row_host_taxid is not None:
+                spec_by_name = _resolve_host_spec(manifest, row_host_name, None)
+                if spec_by_name is None:
+                    bio_errors.append(
+                        f"Sample '{sid}': declared host '{row_host_name}' not found in manifest.hosts "
+                        f"({sorted(manifest.hosts.keys())})"
+                    )
+                elif spec_by_name.host_taxid != row_host_taxid:
+                    bio_errors.append(
+                        f"Sample '{sid}': declared host '{row_host_name}' has host_taxid="
+                        f"{spec_by_name.host_taxid}, disagreeing with declared_host_taxid={row_host_taxid}"
+                    )
+                else:
+                    row_host_spec = spec_by_name
+            else:
+                row_host_spec = _resolve_host_spec(manifest, row_host_name, row_host_taxid)
+                if row_host_spec is None:
+                    bio_errors.append(
+                        f"Sample '{sid}': declared host (name={row_host_name!r}, "
+                        f"taxid={row_host_taxid!r}) not found in manifest.hosts "
+                        f"({sorted(manifest.hosts.keys())})"
+                    )
+
+            if row_host_spec is not None:
+                prefix = row_host_spec.hostile_masked_bowtie2_prefix
+                if _is_placeholder(prefix):
+                    bio_errors.append(
+                        f"Sample '{sid}': declared host Bowtie2 prefix has unresolved placeholder: {prefix}"
+                    )
+                elif not _bowtie2_index_exists(prefix):
+                    bio_errors.append(
+                        f"Sample '{sid}': declared host Bowtie2 index missing or empty "
+                        f"(.1.bt2/.1.bt2l) for '{row_host_name or row_host_spec.host_taxid}': {prefix}"
+                    )
 
         lane = row.get("flowcell_lane", "").strip()
         i7 = row.get("i7_index", "").strip()
@@ -1071,6 +1196,35 @@ def run_preflight(
                 )
             )
 
+    skipped_optional_dbs, configured_optional_dbs = _evaluate_optional_databases(manifest)
+    if skipped_optional_dbs:
+        checks.append(
+            PreflightCheckResult(
+                name="optional_databases",
+                status="SKIP",
+                message=(
+                    "Optional screen DBs unconfigured (short-circuited): "
+                    + ", ".join(skipped_optional_dbs)
+                ),
+                details={
+                    "skipped_flags": skipped_optional_dbs,
+                    "configured": configured_optional_dbs,
+                },
+            )
+        )
+    else:
+        checks.append(
+            PreflightCheckResult(
+                name="optional_databases",
+                status="PASS",
+                message="All optional screen DBs configured and validated",
+                details={
+                    "skipped_flags": [],
+                    "configured": configured_optional_dbs,
+                },
+            )
+        )
+
     # ------------------------------------------------------------------
     # Artifact Emission: preflight_report.json & frozen provenance.json
     # ------------------------------------------------------------------
@@ -1088,6 +1242,7 @@ def run_preflight(
         "input_type": config.input_type.value,
         "host": effective_host,
         "n_samples": len(rows),
+        "skipped_optional_dbs": skipped_optional_dbs,
         "checks": [c.model_dump(mode="json") for c in checks],
         "errors": errors,
         "warnings": warnings,
@@ -1118,6 +1273,7 @@ def run_preflight(
             input_type=config.input_type,
             specimen_class=config.specimen_class,
             batch_incomplete=False,
+            skipped_optional_dbs=skipped_optional_dbs,
             container_digests=container_digests,
             tool_versions={"pathogen-disco-core": __version__},
             git_commit=_get_git_commit(),

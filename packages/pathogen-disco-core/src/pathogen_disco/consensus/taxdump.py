@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import logging
+import sys
 from collections import OrderedDict, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from pathogen_disco.schemas.evidence import SchemaValidationError
 from pathogen_disco.schemas.reports import KingdomGroup, TaxIDResolutionStatus
+
+logger = logging.getLogger(__name__)
 
 _VIRAL_REALM_OR_ROOT_TAXIDS: frozenset[int] = frozenset(
     {
@@ -84,6 +88,7 @@ _RANK_NORMALIZATION_MAP: dict[str, str] = {
     "order": "order",
     "family": "family",
     "genus": "genus",
+    "subgenus": "subgenus",
     "species": "species",
     "subspecies": "subspecies",
     "strain": "strain",
@@ -105,6 +110,7 @@ class TaxDumpIndex:
     merged: dict[int, int] = field(default_factory=dict)
     deleted: set[int] = field(default_factory=set)
     ictv_binomials: dict[int, str] = field(default_factory=dict)
+    ictv_subgenera: dict[int, str] = field(default_factory=dict)
     snapshot_sha256: str = ""
     ancestor_paths: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
@@ -217,9 +223,13 @@ def _load_taxonomy_tsv_into(
     if not path.is_file():
         raise SchemaValidationError(f"Taxonomy TSV path is not a regular file: {path}")
 
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        if reader.fieldnames is None or "taxid" not in reader.fieldnames:
+    csv.field_size_limit(max(csv.field_size_limit(), min(sys.maxsize, 2_147_483_647)))
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
+        if reader.fieldnames is None:
+            raise SchemaValidationError(f"Taxonomy TSV {path} missing required 'taxid' column")
+        reader.fieldnames = [f.strip() if f is not None else "" for f in reader.fieldnames]
+        if "taxid" not in reader.fieldnames:
             raise SchemaValidationError(f"Taxonomy TSV {path} missing required 'taxid' column")
 
         rank_aliases: list[tuple[str, tuple[str, ...]]] = [
@@ -229,6 +239,7 @@ def _load_taxonomy_tsv_into(
             ("order", ("order", "o")),
             ("family", ("family", "f")),
             ("genus", ("genus", "g")),
+            ("subgenus", ("subgenus", "sg")),
             ("species", ("species", "s")),
         ]
         rank_order: dict[str, int] = {rank: idx for idx, (rank, _) in enumerate(rank_aliases)}
@@ -344,32 +355,92 @@ def _load_taxonomy_tsv_into(
                         parent_id = clade_tid
 
 
+def _norm_ictv_header(name: str) -> str:
+    return " ".join(name.strip().lower().replace("_", " ").replace("-", " ").split())
+
+
 def _load_ictv_vmr_into(
     path: Path,
     ictv_binomials: dict[int, str],
+    ictv_subgenera: dict[int, str] | None = None,
 ) -> None:
     if not path.exists():
         raise FileNotFoundError(f"ICTV VMR file not found: {path}")
     if not path.is_file():
         raise SchemaValidationError(f"ICTV VMR path is not a regular file: {path}")
     delimiter = "\t" if path.suffix.lower() in {".tsv", ".txt"} else ","
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
+    csv.field_size_limit(max(csv.field_size_limit(), min(sys.maxsize, 2_147_483_647)))
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+        reader = (
+            csv.DictReader(handle, delimiter=delimiter, quoting=csv.QUOTE_NONE)
+            if delimiter == "\t"
+            else csv.DictReader(handle, delimiter=delimiter)
+        )
         if reader.fieldnames is None:
+            logger.warning("Empty ICTV VMR file (no header): %s", path)
             return
+        norm_to_raw: dict[str, str] = {}
+        for raw_col in reader.fieldnames:
+            if raw_col is None:
+                continue
+            norm = _norm_ictv_header(raw_col)
+            if norm and norm not in norm_to_raw:
+                norm_to_raw[norm] = raw_col
+
         taxid_col = next(
-            (c for c in ("NCBI_TaxID", "ncbi_taxid", "taxid", "TaxID") if c in reader.fieldnames),
+            (
+                norm_to_raw[cand]
+                for cand in (
+                    "ncbi taxid",
+                    "virus ncbi taxid",
+                    "taxid",
+                    "virus taxid",
+                    "ncbi taxon id",
+                    "species taxid",
+                )
+                if cand in norm_to_raw
+            ),
             None,
         )
         species_col = next(
-            (c for c in ("Species", "species", "ICTV_Species") if c in reader.fieldnames),
+            (
+                norm_to_raw[cand]
+                for cand in (
+                    "species",
+                    "ictv species",
+                    "species name",
+                    "virus species",
+                )
+                if cand in norm_to_raw
+            ),
+            None,
+        )
+        subgenus_col = next(
+            (
+                norm_to_raw[cand]
+                for cand in (
+                    "subgenus",
+                    "ictv subgenus",
+                    "virus subgenus",
+                )
+                if cand in norm_to_raw
+            ),
             None,
         )
         if taxid_col is None or species_col is None:
-            return
+            raise SchemaValidationError(
+                f"ICTV VMR file {path} missing required TaxID or Species columns; "
+                f"found headers: {reader.fieldnames}"
+            )
+        rows_seen = 0
+        mapped_count = 0
         for row in reader:
+            rows_seen += 1
             raw_tids = (row.get(taxid_col) or "").strip()
             binomial = (row.get(species_col) or "").strip()
+            subgenus_val = (row.get(subgenus_col) or "").strip() if subgenus_col else ""
+            if subgenus_val.lower() in {"na", "none", "null", "-", ""}:
+                subgenus_val = ""
             if not raw_tids or not binomial:
                 continue
             for token in raw_tids.replace(",", ";").split(";"):
@@ -379,6 +450,15 @@ def _load_ictv_vmr_into(
                 tid = int(cleaned)
                 if tid > 0:
                     ictv_binomials[tid] = binomial
+                    if ictv_subgenera is not None and subgenus_val:
+                        ictv_subgenera[tid] = subgenus_val
+                    mapped_count += 1
+        if rows_seen > 0 and mapped_count == 0:
+            logger.warning(
+                "ICTV VMR file %s had %d row(s) but 0 valid TaxID->Species mappings",
+                path,
+                rows_seen,
+            )
 
 
 def load_taxdump(
@@ -422,6 +502,7 @@ def load_taxdump(
     merged: dict[int, int] = {}
     deleted: set[int] = set()
     ictv_binomials: dict[int, str] = {}
+    ictv_subgenera: dict[int, str] = {}
 
     if taxdump_dir is not None:
         nodes_path = taxdump_dir / "nodes.dmp"
@@ -506,7 +587,7 @@ def load_taxdump(
         _load_taxonomy_tsv_into(taxonomy_tsv, nodes, names)
 
     if ictv_vmr is not None:
-        _load_ictv_vmr_into(ictv_vmr, ictv_binomials)
+        _load_ictv_vmr_into(ictv_vmr, ictv_binomials, ictv_subgenera)
 
     ancestor_paths = _precompute_ancestor_paths(nodes)
     index = TaxDumpIndex(
@@ -515,6 +596,7 @@ def load_taxdump(
         merged=merged,
         deleted=deleted,
         ictv_binomials=ictv_binomials,
+        ictv_subgenera=ictv_subgenera,
         snapshot_sha256=snapshot_sha,
         ancestor_paths=ancestor_paths,
     )
@@ -697,18 +779,85 @@ def phylum_of(taxid: int, index: TaxDumpIndex) -> int | None:
     return None
 
 
+def subgenus_of(taxid: int | None, index: TaxDumpIndex) -> str | None:
+    """Return subgenus name for a TaxID from TaxDump lineage or ICTV VMR."""
+    if taxid is None or taxid <= 0:
+        return None
+    for anc in reversed(ancestor_path(taxid, index)):
+        if rank_of(anc, index) == "subgenus":
+            return name_of(anc, index)
+    if taxid in index.ictv_subgenera:
+        return index.ictv_subgenera[taxid]
+    sp_tid = canonical_species_taxid(taxid, index)
+    return index.ictv_subgenera.get(sp_tid)
+
+
+def compile_watchlist_taxids(
+    watchlist_taxids: Iterable[int],
+    index: TaxDumpIndex,
+) -> dict[int, int]:
+    """Resolve watchlist TaxIDs via merged.dmp/nodes.dmp -> {resolved_active_tid: watchlist_tid}."""
+    compiled: dict[int, int] = {}
+    for raw_tid in watchlist_taxids:
+        if raw_tid <= 0:
+            continue
+        res_tid, _ = resolve_taxid(raw_tid, index)
+        if res_tid is None:
+            continue
+        if res_tid not in compiled or res_tid == raw_tid:
+            compiled[res_tid] = raw_tid
+    return compiled
+
+
+def match_taxid_against_watchlist(
+    taxid: int | None,
+    index: TaxDumpIndex,
+    watchlist_taxids: Iterable[int] | Mapping[int, int],
+    *,
+    match_descendants: bool = True,
+) -> int | None:
+    """Fail-closed TaxDump lineage match against a curated Tier-1 watchlist.
+
+    Returns the most-specific matched watchlist TaxID if ``taxid`` resolves to an active
+    node matching (or descending from, when ``match_descendants=True``) any watchlist entry;
+    otherwise returns ``None``. Deleted, zero, negative, or unresolvable TaxIDs always
+    return ``None`` (fail-closed).
+    """
+    if taxid is None or taxid <= 0:
+        return None
+    res_tid, _ = resolve_taxid(taxid, index)
+    if res_tid is None:
+        return None
+    compiled: Mapping[int, int] = (
+        watchlist_taxids
+        if isinstance(watchlist_taxids, Mapping)
+        else compile_watchlist_taxids(watchlist_taxids, index)
+    )
+    if not compiled:
+        return None
+    if not match_descendants:
+        return compiled.get(res_tid)
+    for anc in reversed(ancestor_path(res_tid, index)):
+        if anc in compiled:
+            return compiled[anc]
+    return None
+
+
 __all__ = [
     "TaxDumpIndex",
     "ancestor_path",
     "canonical_species_taxid",
     "classify_kingdom_group",
+    "compile_watchlist_taxids",
     "is_descendant_or_equal",
     "lineage_has_name_or_taxid",
     "load_taxdump",
+    "match_taxid_against_watchlist",
     "name_of",
     "normalize_rank",
     "phylum_of",
     "rank_of",
     "resolve_taxid",
     "strict_lca",
+    "subgenus_of",
 ]

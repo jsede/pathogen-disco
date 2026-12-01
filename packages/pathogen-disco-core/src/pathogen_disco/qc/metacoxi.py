@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +14,12 @@ from polars.exceptions import PolarsError
 
 from pathogen_disco.schemas.config import RunConfig, RunMode
 from pathogen_disco.schemas.evidence import (
+    METACOXI_METADATA_REQUIRED_COLS,
     SchemaValidationError,
     read_metacoxi_coverage,
-    read_metacoxi_metadata,
 )
+
+logger = logging.getLogger(__name__)
 
 METACOXI_SUMMARY_COLS: list[str] = [
     "sample_id",
@@ -131,7 +135,12 @@ class _SelfContainedTaxIndex:
 
 
 def _parse_dmp_fields(line: str) -> list[str]:
-    return [part.strip() for part in line.rstrip("\r\n").split("|")]
+    stripped = line.rstrip("\r\n")
+    if stripped.endswith("\t|"):
+        stripped = stripped[:-2]
+    elif stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [part.strip() for part in stripped.split("\t|\t")]
 
 
 def _load_tax_index(
@@ -174,7 +183,11 @@ def _load_tax_index(
                     if not raw.strip():
                         continue
                     fields = _parse_dmp_fields(raw)
-                    if len(fields) >= 4 and fields[0].isdigit() and fields[3] == "scientific name":
+                    if (
+                        len(fields) >= 4
+                        and fields[0].isdigit()
+                        and fields[3].lower() == "scientific name"
+                    ):
                         names[int(fields[0])] = fields[1]
 
         nodes_path = taxdump_dir / "nodes.dmp"
@@ -202,6 +215,8 @@ def _load_tax_index(
                         separator="\t",
                         infer_schema_length=0,
                         quote_char=None,
+                        encoding="utf8-lossy",
+                        truncate_ragged_lines=True,
                     )
             except (PolarsError, OSError, ValueError) as exc:
                 raise SchemaValidationError(
@@ -281,6 +296,85 @@ def _dedup_flags(flags: list[str]) -> list[str]:
     return result
 
 
+_METACOXI_PROJECTED_COLS: list[str] = [
+    "Accession",
+    "Species_Taxid",
+    "Species",
+    "Phylum",
+    "Class",
+]
+
+
+def _validate_metacoxi_metadata_header(path: Path) -> bool:
+    if not path.exists():
+        raise FileNotFoundError(f"Evidence file not found: {path}")
+    if not path.is_file():
+        raise SchemaValidationError(f"MetaCOXI metadata path is not a regular file: {path}")
+    if path.stat().st_size == 0:
+        return False
+    header_fields: list[str] | None = None
+    first_blank_line: int | None = None
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.rstrip("\r\n")
+            if stripped == "":
+                if first_blank_line is None:
+                    first_blank_line = line_no
+                continue
+            if first_blank_line is not None:
+                raise SchemaValidationError(
+                    f"MetaCOXI metadata schema mismatch in {path} at line {first_blank_line}: "
+                    "unexpected leading blank line"
+                )
+            header_fields = stripped.split("\t")
+            break
+    if header_fields is None:
+        return False
+    missing = [col for col in METACOXI_METADATA_REQUIRED_COLS if col not in header_fields]
+    if missing:
+        raise SchemaValidationError(
+            f"Missing required columns in {path}: {missing}. Found: {header_fields}"
+        )
+    return True
+
+
+def _scan_metacoxi_metadata_for_accessions(
+    path: Path,
+    target_accessions: Sequence[str],
+) -> pl.DataFrame:
+    empty_projected = pl.DataFrame(
+        schema={
+            "Accession": pl.Utf8(),
+            "Species_Taxid": pl.Utf8(),
+            "Species": pl.Utf8(),
+            "Phylum": pl.Utf8(),
+            "Class": pl.Utf8(),
+        }
+    )
+    if not target_accessions:
+        return empty_projected
+    try:
+        if path.suffix.lower() == ".parquet":
+            lf = pl.scan_parquet(path)
+        else:
+            lf = pl.scan_csv(
+                path,
+                separator="\t",
+                has_header=True,
+                infer_schema_length=0,
+                quote_char=None,
+                encoding="utf8-lossy",
+                truncate_ragged_lines=True,
+            )
+        return (
+            lf.select(_METACOXI_PROJECTED_COLS)
+            .filter(pl.col("Accession").is_in(list(target_accessions)))
+            .collect()
+        )
+    except (PolarsError, OSError, ValueError) as exc:
+        raise SchemaValidationError(f"Failed scanning MetaCOXI metadata {path}: {exc}") from exc
+
+
 def profile_metacoxi(
     sample_id: str,
     mode: RunMode,
@@ -295,14 +389,8 @@ def profile_metacoxi(
     """Profile MetaCOXI alignment coverage against named-header taxonomy metadata (M2)."""
     cfg = config or RunConfig(mode=mode)
 
+    has_meta_rows = _validate_metacoxi_metadata_header(metacoxi_metadata)
     cov_df = read_metacoxi_coverage(metacoxi_pileup)
-    meta_df = read_metacoxi_metadata(metacoxi_metadata)
-    tax_index = _load_tax_index(taxdump_dir, coi_taxid_slice)
-
-    resolved_declared_taxid, _ = tax_index.resolve_taxid(declared_host_taxid)
-    if resolved_declared_taxid is None and declared_host_taxid is not None:
-        resolved_declared_taxid = declared_host_taxid
-    norm_declared_name = _normalize_host_label(declared_host_name)
 
     empty_df = pl.DataFrame(schema=METACOXI_SUMMARY_SCHEMA)
     empty_meta: dict[str, Any] = {
@@ -316,6 +404,10 @@ def profile_metacoxi(
     }
 
     if cov_df.height == 0:
+        if taxdump_dir is not None and not taxdump_dir.exists():
+            raise FileNotFoundError(f"TaxDump directory not found: {taxdump_dir}")
+        if coi_taxid_slice is not None and not coi_taxid_slice.exists():
+            raise FileNotFoundError(f"COI taxid slice not found: {coi_taxid_slice}")
         return empty_df, empty_meta
 
     required_cov_cols = (
@@ -368,24 +460,67 @@ def profile_metacoxi(
     )
 
     if filtered.height == 0:
+        if taxdump_dir is not None and not taxdump_dir.exists():
+            raise FileNotFoundError(f"TaxDump directory not found: {taxdump_dir}")
+        if coi_taxid_slice is not None and not coi_taxid_slice.exists():
+            raise FileNotFoundError(f"COI taxid slice not found: {coi_taxid_slice}")
         return empty_df, empty_meta
+
+    tax_index = _load_tax_index(taxdump_dir, coi_taxid_slice)
+    resolved_declared_taxid, _ = tax_index.resolve_taxid(declared_host_taxid)
+    if resolved_declared_taxid is None and declared_host_taxid is not None:
+        resolved_declared_taxid = declared_host_taxid
+    norm_declared_name = _normalize_host_label(declared_host_name)
+
+    target_accessions = filtered["ID"].drop_nulls().cast(pl.Utf8).unique().to_list()
+    if has_meta_rows and target_accessions:
+        meta_df = _scan_metacoxi_metadata_for_accessions(metacoxi_metadata, target_accessions)
+    else:
+        meta_df = pl.DataFrame(
+            schema={
+                "Accession": pl.Utf8(),
+                "Species_Taxid": pl.Utf8(),
+                "Species": pl.Utf8(),
+                "Phylum": pl.Utf8(),
+                "Class": pl.Utf8(),
+            }
+        )
 
     meta_unique = meta_df.unique(subset=["Accession"], keep="first", maintain_order=True)
     joined = filtered.join(meta_unique, left_on="ID", right_on="Accession", how="left")
 
     grouped: dict[tuple[int | None, str], dict[str, Any]] = {}
     qc_flags: list[str] = []
+    null_species_taxid_rows = 0
+    utf8_lossy_rows = 0
+    unmatched_accessions = 0
 
     for row in joined.to_dicts():
         acc = str(row["ID"])
         raw_tid = row.get("Species_Taxid")
         if raw_tid is not None and not isinstance(raw_tid, int):
-            try:
-                raw_tid = int(str(raw_tid).strip())
-            except ValueError as exc:
-                raise SchemaValidationError(
-                    f"Invalid Species_Taxid in {metacoxi_metadata}: {raw_tid!r}"
-                ) from exc
+            cleaned_tid = str(raw_tid).strip()
+            if cleaned_tid == "":
+                raw_tid = None
+            else:
+                try:
+                    raw_tid = int(cleaned_tid)
+                except ValueError as exc:
+                    raise SchemaValidationError(
+                        f"Invalid Species_Taxid in {metacoxi_metadata}: {raw_tid!r}"
+                    ) from exc
+
+        if raw_tid is None:
+            null_species_taxid_rows += 1
+        if (
+            row.get("Species") is None
+            and row.get("Phylum") is None
+            and row.get("Class") is None
+            and raw_tid is None
+        ):
+            unmatched_accessions += 1
+        if any("\ufffd" in str(row.get(c) or "") for c in ("Species", "Phylum", "Class")):
+            utf8_lossy_rows += 1
 
         resolved_tid, res_status = tax_index.resolve_taxid(raw_tid)
         if res_status == "deleted":
@@ -481,6 +616,18 @@ def profile_metacoxi(
             agg["is_declared_host"] = agg["is_declared_host"] or is_decl
             agg["is_parasite_or_vector"] = agg["is_parasite_or_vector"] or is_para
             agg["_is_vertebrate"] = agg["_is_vertebrate"] or is_vert
+
+    if null_species_taxid_rows > 0 or utf8_lossy_rows > 0 or unmatched_accessions > 0:
+        logger.warning(
+            "MetaCOXI profiling telemetry for %s (%s): matched_rows=%d, null_species_taxid_rows=%d, "
+            "utf8_lossy_rows=%d, unmatched_accessions=%d",
+            sample_id,
+            metacoxi_metadata,
+            joined.height,
+            null_species_taxid_rows,
+            utf8_lossy_rows,
+            unmatched_accessions,
+        )
 
     records = list(grouped.values())
     total_all_reads = sum(int(r["total_reads"]) for r in records)

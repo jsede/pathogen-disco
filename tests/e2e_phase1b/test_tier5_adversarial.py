@@ -92,13 +92,13 @@ def test_t5_02_host_case_insensitive_and_taxid_only_propagation(tmp_path: Path) 
     ctx = json.loads((clin_res.outdir / "qc" / "S1.sample_context.json").read_text(encoding="utf-8"))
     assert ctx["sex_system"] == "XY", f"Expected sex_system=='XY' for homo_sapiens, got {ctx}"
 
-    # 2. Wildlife samplesheet specifying declared_host_taxid=9407 without declared_host_name
+    # 2. Wildlife samplesheet specifying declared_host_taxid=9402 without declared_host_name
     bat_sheet = tmp_path / "wild_taxid_only.csv"
     bat_sheet.write_text(
         "\n".join(
             [
                 "sample_id,r1,r2,batch_id,declared_host_taxid,flowcell_lane,i7_index,i5_index,is_negative_control,stub_contig_count",
-                f"BAT_1,{fq1_a},{fq2_a},batch_001,9407,L001,ATTACTCG,TATAGCCT,false,3",
+                f"BAT_1,{fq1_a},{fq2_a},batch_001,9402,L001,ATTACTCG,TATAGCCT,false,3",
             ]
         )
         + "\n",
@@ -116,7 +116,7 @@ def test_t5_02_host_case_insensitive_and_taxid_only_propagation(tmp_path: Path) 
         (wild_res.outdir / "qc" / "BAT_1.sample_context.json").read_text(encoding="utf-8")
     )
     assert bat_ctx["declared_host_name"] == "Pteropus_alecto", (
-        f"Expected declared_host_taxid=9407 to resolve to Pteropus_alecto, got {bat_ctx}"
+        f"Expected declared_host_taxid=9402 to resolve to Pteropus_alecto, got {bat_ctx}"
     )
 
 
@@ -191,7 +191,12 @@ def test_t5_04_direct_gdata_policy_never_stages_to_jobfs(tmp_path: Path) -> None
     diamond_mock.write_text(
         "#!/usr/bin/env bash\n"
         'echo "DIAMOND_ARGS=$*" >&2\n'
-        f'if [[ "$*" == *"{jobfs_dir}"* ]]; then echo "STAGED_TO_JOBFS_UNEXPECTEDLY" >&2; exit 9; fi\n',
+        'if [[ "$*" != *"--block-size 8"* ]] || [[ "$*" != *"-c 1"* ]] || [[ "$*" != *"--tmpdir"* ]]; then\n'
+        '  echo "MISSING_BLOCK_OR_TMPDIR_FLAGS: $*" >&2; exit 8;\n'
+        "fi\n"
+        f'if [[ "$*" == *"--db {jobfs_dir}"* ]] || [[ -e "{jobfs_dir}/clustered_nr.dmnd" ]]; then\n'
+        '  echo "STAGED_DMND_TO_JOBFS_UNEXPECTEDLY" >&2; exit 9;\n'
+        "fi\n",
         encoding="utf-8",
     )
     diamond_mock.chmod(0o755)
@@ -605,6 +610,7 @@ def test_t5_10_multichunk_scatter_gather_and_empty_low_coding_and_all_zero_conti
         tmp_path=tmp_path / "all_zero",
     )
     assert zero_res.returncode == 0, f"All-0-contig cohort failed:\n{zero_res.stderr}"
+    assert zero_res.find_outputs("cohort_report.html")
     assert zero_res.find_outputs("cohort_summary.tsv")
 
 
@@ -702,20 +708,20 @@ def test_t5_11_bin_helpers_edge_cases_and_evidence_schema_conformance(tmp_path: 
     assert bx_df["qseqid"].to_list() == ["S1__contig_2_0"]
     assert bx_df["qstart"].to_list() == [1]
 
-    # verify_unassembled.sh + run_univec_screen.sh + run_repeat_screen.sh
+    # verify_unassembled.py + run_univec_screen.sh + run_repeat_screen.sh
     cand_tsv = tmp_path / "cand.tsv"
     cand_tsv.write_text(
-        "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\n"
-        "2697049\tSARS-CoV-2\t10\t300\t3\t100.0\n",
+        "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\treads_sampled_for_verify\tmean_k2_conf\tpriority_tier\tis_tier1_candidate\n"
+        "2697049\tSARS-CoV-2\t10\t300\t3\t100.0\t1\t0.90\t1\ttrue\n",
         encoding="utf-8",
     )
     cand_fa = tmp_path / "cand.fa"
-    cand_fa.write_text(">r1\n" + ("A" * 100) + "\n", encoding="utf-8")
+    cand_fa.write_text(">r1|k2_taxid=2697049|k2_conf=0.90\n" + ("A" * 100) + "\n", encoding="utf-8")
     unasm_tsv = tmp_path / "unasm.tsv"
     subprocess.run(
         [
-            "bash",
-            str(BIN_DIR / "verify_unassembled.sh"),
+            sys.executable,
+            str(BIN_DIR / "verify_unassembled.py"),
             "--sample-id",
             "S1",
             "--candidates-tsv",
@@ -1459,3 +1465,434 @@ def test_t5_20_space_separated_cli_host_canonicalized_in_preflight(tmp_path: Pat
     )
     assert bad_res.returncode != 0, "Expected invalid --host 'Invalidus rex' to fail PREFLIGHT"
     assert "not found in manifest.hosts" in (bad_res.stdout + bad_res.stderr)
+
+
+def test_t5_21_optional_db_short_circuit_and_skipped_no_db_provenance(tmp_path: Path) -> None:
+    """T5-21: Unconfigured optional DBs emit 0 Nextflow tasks, preserve rrna_total_pct, and record *_SKIPPED_NO_DB."""
+    manifest = find_stub_manifest()
+    override_yaml = tmp_path / "no_optional_dbs.yaml"
+    override_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "override_reason": "Test optional DB short-circuiting with all 5 optional DBs null",
+                "databases": {
+                    "phix174_ercc92": None,
+                    "kraken2_silva": None,
+                    "amrfinder": None,
+                    "univec": None,
+                    "dfam_repeats": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = run_nextflow_stub(
+        samplesheet=find_stub_samplesheet(mode="clinical", input_type="rna"),
+        manifest=manifest,
+        mode="clinical",
+        input_type="rna",
+        tmp_path=tmp_path / "opt_skip",
+        extra_args=("--db_override", str(override_yaml)),
+    )
+    assert res.returncode == 0, f"Optional DB short-circuit -stub-run failed:\n{res.stdout}\n{res.stderr}"
+
+    trace_names = [r.get("name", "") for r in res.trace_rows]
+    for skipped_proc in (
+        "SPIKEIN_SCREEN",
+        "KRAKEN2_RRNA",
+        "AMRFINDER",
+        "UNIVEC_SCREEN",
+        "REPEAT_SCREEN",
+    ):
+        assert not any(skipped_proc in n for n in trace_names), (
+            f"Expected 0 tasks for unconfigured {skipped_proc}, got: {trace_names}"
+        )
+
+    expected_flags = {
+        "SPIKEIN_SCREEN_SKIPPED_NO_DB",
+        "KRAKEN2_RRNA_SKIPPED_NO_DB",
+        "AMRFINDER_SKIPPED_NO_DB",
+        "UNIVEC_SCREEN_SKIPPED_NO_DB",
+        "REPEAT_SCREEN_SKIPPED_NO_DB",
+    }
+    pf = json.loads(res.find_outputs("preflight_report.json")[0].read_text(encoding="utf-8"))
+    prov = json.loads(res.find_outputs("provenance.json")[0].read_text(encoding="utf-8"))
+    assert expected_flags.issubset(set(pf.get("skipped_optional_dbs", []))), pf
+    assert expected_flags.issubset(set(prov.get("skipped_optional_dbs", []))), prov
+
+    ctx_files = res.find_outputs("*.sample_context.json")
+    assert ctx_files
+    for ctx_f in ctx_files:
+        ctx_data = json.loads(ctx_f.read_text(encoding="utf-8"))
+        assert expected_flags.issubset(set(ctx_data.get("skipped_optional_dbs", []))), ctx_data
+
+    qc_files = res.find_outputs("*.host_qc.json")
+    assert qc_files
+    for qc_f in qc_files:
+        qc_data = json.loads(qc_f.read_text(encoding="utf-8"))
+        assert qc_data.get("rrna_total_pct") is not None and qc_data["rrna_total_pct"] > 0.0, qc_data
+
+
+def test_t5_22_host_deplete_bt2l_bbmap_xmx_and_metacoxi_filter(tmp_path: Path) -> None:
+    """T5-22: HOST_DEPLETE supports .1.bt2l + fails loudly on missing index; BBMap uses -Xmx; METACOXI filters zero-read rows."""
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    for script in BIN_DIR.iterdir():
+        if script.is_file():
+            os.symlink(script, bin_dir / script.name)
+
+    args_log = tmp_path / "tool_args.log"
+    (bin_dir / "bowtie2").write_text(
+        "#!/usr/bin/env bash\n"
+        'out_sam=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  if [ "$1" = "-S" ]; then out_sam="$2"; shift 2; else shift 1; fi\n'
+        'done\n'
+        'printf "@HD\\tVN:1.6\\n@SQ\\tSN:chr1\\tLN:1000\\n" > "${out_sam}"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "samtools").write_text(
+        "#!/usr/bin/env bash\n"
+        'cmd="$1"; shift\n'
+        'if [ "$cmd" = "view" ]; then echo "MOCKBAM"; exit 0; fi\n'
+        'if [ "$cmd" = "collate" ]; then\n'
+        '  out_o=""\n'
+        '  while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out_o="$2"; shift 2; else shift 1; fi; done\n'
+        '  if [ -n "$out_o" ]; then echo "MOCKBAM" > "$out_o"; else echo "MOCKBAM"; fi\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$cmd" = "sort" ]; then\n'
+        '  out_o=""\n'
+        '  while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out_o="$2"; shift 2; else shift 1; fi; done\n'
+        '  echo "MOCKBAM" > "$out_o"; exit 0\n'
+        'fi\n'
+        'if [ "$cmd" = "fastq" ]; then\n'
+        '  r1=""; r2=""\n'
+        '  while [ $# -gt 0 ]; do case "$1" in -1) r1="$2"; shift 2;; -2) r2="$2"; shift 2;; *) shift 1;; esac; done\n'
+        '  python3 -c "import gzip, sys; [gzip.open(p, \'wt\').write(\'@r1\\nACGTACGT\\n+\\nIIIIIIII\\n\') for p in sys.argv[1:]]" "$r1" "$r2"\n'
+        '  exit 0\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "filter_host_bam.py").unlink(missing_ok=True)
+    (bin_dir / "filter_host_bam.py").write_text(
+        "#!/usr/bin/env python3\n"
+        "import argparse; from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--in-bam'); p.add_argument('--mode'); p.add_argument('--out-host-bam'); p.add_argument('--out-nonhost-bam'); p.add_argument('--threads')\n"
+        "a = p.parse_args()\n"
+        "Path(a.out_host_bam).write_text('MOCK'); Path(a.out_nonhost_bam).write_text('MOCK')\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "pileup.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "PILEUP_ARGS=$*" >> "{args_log}"\n'
+        'out_p=""\n'
+        'for tok in "$@"; do case "$tok" in out=*) out_p="${tok#out=}";; esac; done\n'
+        'printf "#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n" > "$out_p"\n'
+        'printf "ZERO_ROW\\t0.0\\t500\\t0.5\\t0.0\\t0\\t0\\t0\\t0.0\\t0.0\\t0.0\\n" >> "$out_p"\n'
+        'printf "HIT_ROW\\t5.0\\t500\\t0.5\\t50.0\\t250\\t3\\t2\\t0.5\\t5.0\\t1.0\\n" >> "$out_p"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "pigz").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-dc" ]; then python3 -c "import gzip, sys; sys.stdout.write(gzip.open(sys.argv[1], \'rt\').read())" "$2"; fi\n',
+        encoding="utf-8",
+    )
+    for tool in ("bowtie2", "samtools", "filter_host_bam.py", "pileup.sh", "pigz"):
+        (bin_dir / tool).chmod(0o755)
+
+    fq1 = write_valid_fastq_gz(tmp_path / "s_R1.fastq.gz", "s1")
+    fq2 = write_valid_fastq_gz(tmp_path / "s_R2.fastq.gz", "s1")
+    bt2l_prefix = tmp_path / "host_bt2l"
+    (tmp_path / "host_bt2l.1.bt2l").write_bytes(b"BT2L")
+    mc_prefix = tmp_path / "mc"
+    (tmp_path / "mc.1.bt2").write_bytes(b"BT2")
+
+    probe_nf = tmp_path / "probe_qc.nf"
+    probe_nf.write_text(
+        "\n".join(
+            [
+                "nextflow.enable.dsl = 2",
+                f"include {{ HOST_DEPLETE }} from '{REPO_ROOT}/modules/local/host_deplete'",
+                f"include {{ METACOXI_PROFILE }} from '{REPO_ROOT}/modules/local/metacoxi_profile'",
+                "params.bad_host = false",
+                "workflow {",
+                "    def meta = [id: 'S1', mode: 'wildlife', input_type: 'rna', declared_host_name: 'Pteropus_alecto']",
+                f"    def prefix = params.bad_host ? '{tmp_path / 'missing_host'}' : '{bt2l_prefix}'",
+                "    def mmap = [hosts: [Pteropus_alecto: [host_taxid: 9402, hostile_masked_bowtie2_prefix: prefix]],",
+                f"               databases: [metacoxi: [bowtie2_prefix: '{mc_prefix}']]]",
+                f"    def ch_reads = Channel.of(tuple(meta, file('{fq1}'), file('{fq2}')))",
+                "    HOST_DEPLETE(ch_reads, Channel.value('sha1'), Channel.value(mmap))",
+                "    METACOXI_PROFILE(ch_reads, Channel.value('sha1'), Channel.value(mmap))",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    probe_cfg = tmp_path / "probe.config"
+    probe_cfg.write_text("process.memory = 8.GB\nprocess.cpus = 2\nparams.host = 'Homo_sapiens'\n", encoding="utf-8")
+
+    env = _base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
+    ok_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_ok.log"), "-c", str(probe_cfg), "run", str(probe_nf), "-w", str(tmp_path / "work_ok")],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, f"HOST_DEPLETE(.1.bt2l) / METACOXI failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
+    log_txt = args_log.read_text(encoding="utf-8")
+    assert "-Xmx5734m" in log_txt, f"Expected -Xmx5734m (70% of 8 GB) on pileup.sh, got:\n{log_txt}"
+    mc_pileups = list((tmp_path / "work_ok").rglob("S1_metacoxi.pileup.tsv"))
+    assert mc_pileups, "Missing S1_metacoxi.pileup.tsv"
+    mc_text = mc_pileups[0].read_text(encoding="utf-8")
+    assert "HIT_ROW" in mc_text and "ZERO_ROW" not in mc_text, mc_text
+
+    fail_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_fail.log"), "-c", str(probe_cfg), "run", str(probe_nf), "--bad_host", "true", "-w", str(tmp_path / "work_fail")],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert fail_proc.returncode != 0, "HOST_DEPLETE must fail loudly when both .1.bt2 and .1.bt2l are missing"
+
+
+def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> None:
+    """T5-23: WILDLIFE_HANDLER_CHECK uses Bowtie2 against Homo_sapiens, preserves reads, and propagates OOM 137."""
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    for script in BIN_DIR.iterdir():
+        if script.is_file():
+            os.symlink(script, bin_dir / script.name)
+
+    (bin_dir / "bowtie2").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${MOCK_OOM:-0}" = "1" ]; then exit 137; fi\n'
+        'out_sam=""\n'
+        'while [ $# -gt 0 ]; do if [ "$1" = "-S" ]; then out_sam="$2"; shift 2; else shift 1; fi; done\n'
+        'printf "@HD\\tVN:1.6\\nreadA\\t99\\tchr1\\t10\\t60\\t50M\\t=\\t60\\t100\\t*\\t*\\n" > "${out_sam}"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "samtools").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "view" ]; then shift; while [[ "$1" == -* ]]; do if [ "$1" = "-F" ]; then shift 2; else shift 1; fi; done; grep -v "^@" "$1" || true; fi\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "pigz").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-dc" ]; then python3 -c "import gzip, sys; sys.stdout.write(gzip.open(sys.argv[1], \'rt\').read())" "$2"; fi\n',
+        encoding="utf-8",
+    )
+    for tool in ("bowtie2", "samtools", "pigz"):
+        (bin_dir / tool).chmod(0o755)
+
+    fq1 = write_valid_fastq_gz(tmp_path / "w_R1.fastq.gz", "w1")
+    fq2 = write_valid_fastq_gz(tmp_path / "w_R2.fastq.gz", "w1")
+    human_prefix = tmp_path / "Homo_sapiens_masked"
+    (tmp_path / "Homo_sapiens_masked.1.bt2").write_bytes(b"BT2")
+
+    probe_nf = tmp_path / "probe_handler.nf"
+    probe_nf.write_text(
+        "\n".join(
+            [
+                "nextflow.enable.dsl = 2",
+                f"include {{ WILDLIFE_HANDLER_CHECK }} from '{REPO_ROOT}/modules/local/wildlife_handler_check'",
+                "workflow {",
+                "    def meta = [id: 'BAT1', mode: 'wildlife', input_type: 'rna']",
+                f"    def mmap = [hosts: [Homo_sapiens: [host_taxid: 9606, hostile_masked_bowtie2_prefix: '{human_prefix}']]]",
+                f"    WILDLIFE_HANDLER_CHECK(Channel.of(tuple(meta, file('{fq1}'), file('{fq2}'))), Channel.value('sha1'), Channel.value(mmap))",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ok_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_ok.log"), "run", str(probe_nf), "-w", str(tmp_path / "work_ok")],
+        cwd=str(tmp_path),
+        env=_base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, f"WILDLIFE_HANDLER_CHECK failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
+    rpm_files = list((tmp_path / "work_ok").rglob("BAT1_handler_rpm.json"))
+    assert rpm_files
+    rpm_val = json.loads(rpm_files[0].read_text(encoding="utf-8"))["human_handler_reads_rpm"]
+    assert rpm_val > 0.0, rpm_val
+
+    oom_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_oom.log"), "run", str(probe_nf), "-w", str(tmp_path / "work_oom")],
+        cwd=str(tmp_path),
+        env=_base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_OOM": "1"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert oom_proc.returncode != 0, "WILDLIFE_HANDLER_CHECK must not swallow OOM 137 via || true"
+
+
+def test_t5_24_adaptive_scatter_and_unassembled_verify_wiring(tmp_path: Path) -> None:
+    """T5-24: SEQKIT_SPLIT_CHUNKS emits clean .fa chunks and UNASSEMBLED_KMER -> UNASSEMBLED_VERIFY emits 16-col TSV & fails on 137."""
+    _core_src_on_sys_path()
+    from pathogen_disco.schemas.evidence import read_unassembled_evidence
+
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    for script in BIN_DIR.iterdir():
+        if script.is_file():
+            os.symlink(script, bin_dir / script.name)
+
+    (bin_dir / "pigz").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-dc" ]; then python3 -c "import gzip, sys; sys.stdout.write(gzip.open(sys.argv[1], \'rt\').read())" "$2"; fi\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "kraken2").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "${MOCK_K2_OOM:-0}" = "1" ]; then exit 137; fi\n'
+        'out_f=""; rep_f=""\n'
+        'while [ $# -gt 0 ]; do case "$1" in --output) out_f="$2"; shift 2;; --report) rep_f="$2"; shift 2;; --paired) shift 1;; --db|--threads|--confidence) shift 2;; *) shift 1;; esac; done\n'
+        'printf "C\\tread_1\\t2697049\\t100\\t2697049:35\\nC\\tread_2\\t2697049\\t100\\t2697049:35\\n" > "$out_f"\n'
+        'printf "100.00\\t2\\t2\\tS\\t2697049\\tSevere acute respiratory syndrome coronavirus 2\\n" > "$rep_f"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "blastn").write_text(
+        "#!/usr/bin/env bash\n"
+        'q=""\n'
+        'while [ $# -gt 0 ]; do if [ "$1" = "-query" ]; then q="$2"; shift 2; else shift 1; fi; done\n'
+        'python3 -c "import sys; hdrs=[l[1:].split()[0] for l in open(sys.argv[1]) if l.startswith(\'>\')]; [print(f\'{h}\\t2697049\\t99.0\\t1e-30\\t120.0\') for h in hdrs]" "$q"\n',
+        encoding="utf-8",
+    )
+    for tool in ("pigz", "kraken2", "blastn"):
+        (bin_dir / tool).chmod(0o755)
+
+    fq1 = tmp_path / "u_R1.fastq.gz"
+    fq2 = tmp_path / "u_R2.fastq.gz"
+    fqs = tmp_path / "u_singletons.fastq.gz"
+    import gzip as _gz
+    with _gz.open(fq1, "wt", encoding="utf-8") as h1, _gz.open(fq2, "wt", encoding="utf-8") as h2, _gz.open(fqs, "wt", encoding="utf-8") as hs:
+        h1.write("@read_1\n" + ("ACGT" * 25) + "\n+\n" + ("I" * 100) + "\n@read_2\n" + ("TGCA" * 25) + "\n+\n" + ("I" * 100) + "\n")
+        h2.write("@read_1\n" + ("ACGT" * 25) + "\n+\n" + ("I" * 100) + "\n@read_2\n" + ("TGCA" * 25) + "\n+\n" + ("I" * 100) + "\n")
+        hs.write("")
+
+    k2_dir = tmp_path / "k2_db"
+    k2_dir.mkdir()
+    (k2_dir / "hash.k2d").write_bytes(b"K2")
+    nt_dir = tmp_path / "nt_db"
+    nt_dir.mkdir()
+    (nt_dir / "core_nt.nal").write_text("TITLE mock\n", encoding="utf-8")
+    taxdump_dir = tmp_path / "taxdump"
+    taxdump_dir.mkdir()
+    (taxdump_dir / "nodes.dmp").write_text(
+        "1\t|\t1\t|\tno rank\t|\n"
+        "10239\t|\t1\t|\tsuperkingdom\t|\n"
+        "2697049\t|\t10239\t|\tspecies\t|\n",
+        encoding="utf-8",
+    )
+    (taxdump_dir / "names.dmp").write_text(
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n"
+        "10239\t|\tViruses\t|\t\t|\tscientific name\t|\n"
+        "2697049\t|\tSevere acute respiratory syndrome coronavirus 2\t|\t\t|\tscientific name\t|\n",
+        encoding="utf-8",
+    )
+    (taxdump_dir / "merged.dmp").write_text("", encoding="utf-8")
+
+    ctg_fa = tmp_path / "contigs.fa"
+    ctg_fa.write_text(">c1\n" + ("A" * 800) + "\n>c2\n" + ("C" * 800) + "\n>c3\n" + ("G" * 800) + "\n", encoding="utf-8")
+    orf_fa = tmp_path / "orfs.faa"
+    orf_fa.write_text(">orf1\n" + ("M" * 60) + "\n", encoding="utf-8")
+    low_fa = tmp_path / "low.fa"
+    low_fa.write_text("", encoding="utf-8")
+
+    probe_nf = tmp_path / "probe_unasm_split.nf"
+    probe_nf.write_text(
+        "\n".join(
+            [
+                "nextflow.enable.dsl = 2",
+                f"include {{ SEQKIT_SPLIT_CHUNKS }} from '{REPO_ROOT}/modules/local/seqkit_split_chunks'",
+                f"include {{ UNASSEMBLED_KMER }} from '{REPO_ROOT}/modules/local/unassembled_kmer'",
+                f"include {{ UNASSEMBLED_VERIFY }} from '{REPO_ROOT}/modules/local/unassembled_verify'",
+                "workflow {",
+                "    def meta = [id: 'S1', mode: 'clinical', input_type: 'rna']",
+                f"    def mmap = [taxonomy: [ncbi_taxdump: [path: '{taxdump_dir}']], databases: [kraken2_pluspfp: [path: '{k2_dir}'], blast_core_nt: [db_prefix: '{nt_dir / 'core_nt'}']]]",
+                f"    SEQKIT_SPLIT_CHUNKS(Channel.of(tuple(meta, file('{ctg_fa}'), file('{orf_fa}'), file('{low_fa}'))))",
+                f"    UNASSEMBLED_KMER(Channel.of(tuple(meta, file('{fq1}'), file('{fq2}'), file('{fqs}'))), Channel.value('sha1'), Channel.value(mmap))",
+                "    UNASSEMBLED_VERIFY(UNASSEMBLED_KMER.out.candidates, Channel.value('sha1'), Channel.value(mmap))",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    probe_cfg = tmp_path / "probe.config"
+    probe_cfg.write_text(
+        "\n".join(
+            [
+                "params.blast_chunk_size = null",
+                "params.blast_target_bp = 1000",
+                "params.blast_min_chunks = 1",
+                "params.blast_max_chunks = 2",
+                "params.diamond_blastp_chunk_size = null",
+                "params.diamond_blastp_target_records = 30000",
+                "params.diamond_blastp_min_chunks = 1",
+                "params.diamond_blastp_max_chunks = 3",
+                "params.diamond_blastx_chunk_size = null",
+                "params.diamond_blastx_target_records = 5000",
+                "params.diamond_blastx_min_chunks = 1",
+                "params.diamond_blastx_max_chunks = 3",
+                "params.cdd_chunk_size = null",
+                "params.cdd_target_records = 20000",
+                "params.cdd_min_chunks = 1",
+                "params.cdd_max_chunks = 2",
+                "params.unasm_verify_max_reads = 5000",
+                "params.unasm_verify_dmnd_fallback = false",
+                "params.blast_evalue = '1e-5'",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ok_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_ok.log"), "-c", str(probe_cfg), "run", str(probe_nf), "-w", str(tmp_path / "work_ok")],
+        cwd=str(tmp_path),
+        env=_base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, f"Split/Unasm probe failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
+
+    contig_parts = list((tmp_path / "work_ok").rglob("chunks_contigs/*.fa"))
+    assert len(contig_parts) == 2, f"Expected clamped 2 chunks, got: {contig_parts}"
+    assert all(not p.name.endswith(".fa.fa") for p in contig_parts), contig_parts
+
+    ev_files = list((tmp_path / "work_ok").rglob("S1.unassembled_evidence.tsv"))
+    assert ev_files
+    ev_df = read_unassembled_evidence(ev_files[0])
+    assert ev_df.height == 1
+    assert ev_df["verified_by_alignment"].to_list() == [True]
+    assert ev_df["reads_taxon_confirmed"].to_list() == [2]
+
+    oom_proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_oom.log"), "-c", str(probe_cfg), "run", str(probe_nf), "-w", str(tmp_path / "work_oom")],
+        cwd=str(tmp_path),
+        env=_base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}", "MOCK_K2_OOM": "1"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert oom_proc.returncode != 0, "UNASSEMBLED_KMER must propagate kraken2 OOM 137"

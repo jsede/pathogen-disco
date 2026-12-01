@@ -3,6 +3,11 @@ process METACOXI_PROFILE {
     label 'process_medium'
     label 'container_qc'
 
+    publishDir "${params.outdir}/qc",
+        pattern: "*_metacoxi.pileup.tsv",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() == 'full')
+
     input:
     tuple val(meta), path(r1), path(r2)
     val manifest_sha256
@@ -13,9 +18,10 @@ process METACOXI_PROFILE {
 
     script:
     def mc_prefix = manifest_map?.databases?.metacoxi?.bowtie2_prefix ?: ''
+    def bbmap_xmx_mb = Math.max(2048, ((task.memory?.toMega() ?: 4096) * 0.70) as int)
     """
     set -euo pipefail
-    if [ -n "${mc_prefix}" ] && [ -e "${mc_prefix}.1.bt2" ]; then
+    if [ -n "${mc_prefix}" ] && { [ -s "${mc_prefix}.1.bt2" ] || [ -s "${mc_prefix}.1.bt2l" ]; }; then
         bowtie2 \\
             -p ${task.cpus} \\
             --local \\
@@ -25,7 +31,9 @@ process METACOXI_PROFILE {
             -2 "${r2}" \\
             -S metacoxi.sam 2> metacoxi_bt2.log
         samtools view -@ ${task.cpus} -bS -F 4 metacoxi.sam > metacoxi.bam
-        pileup.sh in=metacoxi.bam out="${meta.id}_metacoxi.pileup.tsv" overwrite=true
+        pileup.sh -Xmx${bbmap_xmx_mb}m in=metacoxi.bam out=metacoxi.raw.pileup.tsv overwrite=true
+        awk -F'\\t' 'NR==1 || (\$7+\$8)>0' metacoxi.raw.pileup.tsv > "${meta.id}_metacoxi.pileup.tsv"
+        rm -f metacoxi.raw.pileup.tsv
     else
         printf "#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n" > "${meta.id}_metacoxi.pileup.tsv"
     fi

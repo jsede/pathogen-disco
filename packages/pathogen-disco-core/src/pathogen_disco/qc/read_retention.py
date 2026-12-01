@@ -531,14 +531,16 @@ def evaluate_read_retention(
         ribo_status = "PASS"
 
     if nonrrna_pairs is not None:
-        floor = (
-            cfg.min_effective_nonrrna_clinical
-            if mode == RunMode.CLINICAL
-            else cfg.min_effective_nonrrna_wildlife
-        )
-        if nonrrna_pairs < floor:
-            qc_flags.append("INSUFFICIENT_NONRRNA_DEPTH")
-            can_certify_negative = False
+        if mode == RunMode.CLINICAL:
+            if nonrrna_pairs < cfg.min_effective_nonrrna_clinical:
+                qc_flags.append("INSUFFICIENT_NONRRNA_DEPTH")
+                can_certify_negative = False
+        else:
+            if nonrrna_pairs < cfg.min_effective_nonrrna_wildlife_fail:
+                qc_flags.append("INSUFFICIENT_NONRRNA_DEPTH")
+                can_certify_negative = False
+            elif nonrrna_pairs < cfg.min_effective_nonrrna_wildlife_warn:
+                qc_flags.append("LOW_NONRRNA_DEPTH_ADVISORY")
 
     if rrna_other_pct is not None and rrna_other_pct > cfg.rrna_other_audit_pct:
         qc_flags.append("OTHER_RRNA_AUDIT_REQUIRED")

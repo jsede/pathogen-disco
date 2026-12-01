@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-import csv
+import sys
 from pathlib import Path
 
 DIAMOND_COLS = [
@@ -37,48 +37,78 @@ def main() -> None:
         out_path.write_text("\t".join(DIAMOND_COLS) + "\n", encoding="utf-8")
         return
 
-    norm_rows: list[list[object]] = []
-    with in_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.reader(fh, delimiter="\t")
-        for idx, row in enumerate(reader):
-            if not row:
+    skipped_short = 0
+    skipped_invalid = 0
+    rejoined_rows = 0
+
+    with (
+        in_path.open("r", encoding="utf-8-sig", errors="replace") as in_fh,
+        out_path.open("w", encoding="utf-8", newline="\n") as out_fh,
+    ):
+        out_fh.write("\t".join(DIAMOND_COLS) + "\n")
+        for idx, raw_line in enumerate(in_fh):
+            stripped = raw_line.rstrip("\r\n")
+            if not stripped.strip():
                 continue
-            if idx == 0 and row[0].strip() == "qseqid":
+            parts = stripped.split("\t")
+            if idx == 0 and parts[0].strip() == "qseqid":
                 continue
-            if len(row) < 13:
+            if len(parts) < 13:
+                skipped_short += 1
                 continue
-            qseqid = row[0].strip()
-            qlen_nt = int(row[1])
+
+            if len(parts) > 13:
+                extra = len(parts) - 13
+                stitle_raw = " ".join(parts[3 : 4 + extra])
+                tail = parts[4 + extra :]
+                rejoined_rows += 1
+            else:
+                stitle_raw = parts[3]
+                tail = parts[4:]
+
+            stitle = stitle_raw.replace("\t", " ").replace("\r", " ").replace("\n", " ")
+            qseqid = parts[0].strip()
+            try:
+                qlen_nt = int(parts[1])
+                qs = int(tail[2])
+                qe = int(tail[3])
+            except ValueError:
+                skipped_invalid += 1
+                continue
+
             qlen_aa = max(1, qlen_nt // 3)
-            qs = int(row[6])
-            qe = int(row[7])
             nt_start = min(qs, qe)
             nt_end = max(qs, qe)
             qstart_aa = max(1, min(qlen_aa, (nt_start - 1) // 3 + 1))
             qend_aa = max(qstart_aa, min(qlen_aa, (nt_end - 1) // 3 + 1))
             norm_qseqid = f"{qseqid}_0"
-            norm_rows.append(
-                [
-                    norm_qseqid,
-                    qlen_aa,
-                    row[2],
-                    row[3],
-                    row[4],
-                    row[5],
-                    qstart_aa,
-                    qend_aa,
-                    row[8],
-                    row[9],
-                    row[10],
-                    row[11],
-                    row[12],
-                ]
+            out_fh.write(
+                "\t".join(
+                    [
+                        norm_qseqid,
+                        str(qlen_aa),
+                        parts[2],
+                        stitle,
+                        tail[0],
+                        tail[1],
+                        str(qstart_aa),
+                        str(qend_aa),
+                        tail[4],
+                        tail[5],
+                        tail[6],
+                        tail[7],
+                        tail[8],
+                    ]
+                )
+                + "\n"
             )
 
-    with out_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
-        writer.writerow(DIAMOND_COLS)
-        writer.writerows(norm_rows)
+    if skipped_short or skipped_invalid or rejoined_rows:
+        print(
+            f"[normalize_diamond_blastx] rejoined_stitle_rows={rejoined_rows} "
+            f"skipped_short={skipped_short} skipped_invalid={skipped_invalid}",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

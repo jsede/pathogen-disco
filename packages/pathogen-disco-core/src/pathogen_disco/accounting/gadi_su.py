@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import re
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -267,8 +268,9 @@ def parse_nci_account(path: Path) -> dict[str, Any]:
 
 def _read_trace_rows(trace_path: Path) -> list[dict[str, str]]:
     _ensure_file(trace_path, "trace")
+    csv.field_size_limit(max(csv.field_size_limit(), min(sys.maxsize, 2_147_483_647)))
     try:
-        raw_text = trace_path.read_text(encoding="utf-8", errors="replace")
+        raw_text = trace_path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as exc:
         raise SchemaValidationError(f"Failed reading Nextflow trace {trace_path}: {exc}") from exc
 
@@ -276,25 +278,28 @@ def _read_trace_rows(trace_path: Path) -> list[dict[str, str]]:
     if not lines:
         raise SchemaValidationError(f"Empty Nextflow trace file (missing header): {trace_path}")
 
-    reader = csv.DictReader(lines, delimiter="\t")
-    if not reader.fieldnames:
-        raise SchemaValidationError(f"Missing header in Nextflow trace {trace_path}")
+    try:
+        reader = csv.DictReader(lines, delimiter="\t")
+        if not reader.fieldnames:
+            raise SchemaValidationError(f"Missing header in Nextflow trace {trace_path}")
 
-    missing = [col for col in _REQUIRED_TRACE_COLS if col not in reader.fieldnames]
-    if missing:
-        raise SchemaValidationError(
-            f"Missing required trace columns in {trace_path}: {missing}. Found: {reader.fieldnames}"
-        )
-
-    expected_len = len(reader.fieldnames)
-    rows: list[dict[str, str]] = []
-    for line_no, row in enumerate(reader, start=2):
-        if None in row or len(row) != expected_len:
+        missing = [col for col in _REQUIRED_TRACE_COLS if col not in reader.fieldnames]
+        if missing:
             raise SchemaValidationError(
-                f"Ragged row in Nextflow trace {trace_path} at line {line_no}"
+                f"Missing required trace columns in {trace_path}: {missing}. Found: {reader.fieldnames}"
             )
-        rows.append({k: (v if v is not None else "") for k, v in row.items()})
-    return rows
+
+        expected_len = len(reader.fieldnames)
+        rows: list[dict[str, str]] = []
+        for line_no, row in enumerate(reader, start=2):
+            if None in row or len(row) != expected_len:
+                raise SchemaValidationError(
+                    f"Ragged row in Nextflow trace {trace_path} at line {line_no}"
+                )
+            rows.append({k: (v if v is not None else "") for k, v in row.items()})
+        return rows
+    except csv.Error as exc:
+        raise SchemaValidationError(f"Failed parsing Nextflow trace {trace_path}: {exc}") from exc
 
 
 def _read_qstat_jobs(qstat_json_paths: Sequence[Path]) -> dict[str, dict[str, Any]]:
@@ -302,7 +307,7 @@ def _read_qstat_jobs(qstat_json_paths: Sequence[Path]) -> dict[str, dict[str, An
     for qp in qstat_json_paths:
         _ensure_file(qp, "qstat_json")
         try:
-            payload = json.loads(qp.read_text(encoding="utf-8"))
+            payload = json.loads(qp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SchemaValidationError(f"Malformed qstat JSON in {qp}: {exc}") from exc
 

@@ -66,9 +66,9 @@ def test_t1_fa3_02_db_manifest_measured_gadi_footprints_and_policies() -> None:
     diamond = manifest.databases["diamond_nr"]
     assert (diamond.path or "").endswith("clustered_nr.dmnd")
     assert diamond.approx_size_gb == pytest.approx(180.0, abs=1.0)
-    assert diamond.stage_to_jobfs_policy == "always"
+    assert diamond.stage_to_jobfs_policy == "direct_gdata"
     rec_jobfs = diamond.recommended_jobfs_gb or getattr(diamond, "ext_jobfs_gb", None)
-    assert rec_jobfs == pytest.approx(300.0, abs=1.0)
+    assert rec_jobfs == pytest.approx(20.0, abs=1.0)
 
     _, k2 = find_kraken2_entry(manifest)
     assert "pluspf_20240319" in (k2.path or k2.db_prefix or "")
@@ -112,7 +112,7 @@ def test_t1_fa3_03_db_manifest_hosts_and_anser_guard() -> None:
     assert human.chrX_nonpar_len_bp and human.chrY_nonpar_len_bp
 
     bat = manifest.hosts["Pteropus_alecto"]
-    assert bat.host_taxid == 9407
+    assert bat.host_taxid == 9402
     assert bat.sex_check_supported is False
 
     goose = manifest.hosts["Anser_anser"]
@@ -181,15 +181,13 @@ def test_t1_fa3_05_db_manifest_preflight_against_mock_site_root(tmp_path: Path) 
     (mock_site / "diamond" / "clustered_nr.dmnd").write_bytes(b"DMNDMOCK")
     (mock_site / "kraken2" / "pluspf_20240319").mkdir(parents=True)
     (mock_site / "kraken2" / "pluspf_20240319" / "hash.k2d").write_bytes(b"K2MOCK")
+    (mock_site / "kraken2" / "HPRC_db").mkdir(parents=True)
+    (mock_site / "kraken2" / "HPRC_db" / "hash.k2d").write_bytes(b"K2HPRC")
     (mock_site / "bowtie2" / "metacoxi").mkdir(parents=True)
     (mock_site / "bowtie2" / "metacoxi" / "MetaCOXI.1.bt2").write_bytes(b"BT2")
     (mock_site / "bowtie2" / "metacoxi" / "MetaCOXI_Taxonomy_Metadata.tsv").write_text(
         "Accession\tSpecies_Taxid\nACC1\t9606\n", encoding="utf-8"
     )
-    for host_name in ("Homo_sapiens", "Pteropus_alecto", "Anser_anser", "Sus_scrofa"):
-        host_dir = mock_site / "bowtie2" / "hosts_masked" / host_name
-        host_dir.mkdir(parents=True)
-        (host_dir / f"{host_name}_masked.1.bt2").write_bytes(b"BT2")
 
     # Populate any extra site_root DB paths declared in db_manifest.yaml
     _, _, load_manifest = _import_manifest_helpers()
@@ -259,6 +257,19 @@ def test_t1_fa3_05_db_manifest_preflight_against_mock_site_root(tmp_path: Path) 
                         patch[k] = str(target)
                 if patch:
                     override_payload["databases"][db_name] = patch  # type: ignore[index]
+
+    host_overrides: dict[str, dict[str, str]] = {}
+    for host_name, host_dict in (raw_db_manifest.get("hosts") or {}).items():
+        if isinstance(host_dict, dict):
+            prefix = host_dict.get("hostile_masked_bowtie2_prefix")
+            if isinstance(prefix, str) and prefix.startswith("/g/data/"):
+                host_dir = mock_backup / "bowtie2" / host_name
+                host_dir.mkdir(parents=True, exist_ok=True)
+                mock_prefix = host_dir / host_name
+                (host_dir / f"{host_name}.1.bt2").write_bytes(b"BT2")
+                host_overrides[host_name] = {"hostile_masked_bowtie2_prefix": str(mock_prefix)}
+    if host_overrides:
+        override_payload["hosts"] = host_overrides
 
     override_yaml = tmp_path / "override.yaml"
     override_yaml.write_text(yaml.safe_dump(override_payload), encoding="utf-8")

@@ -38,8 +38,8 @@ databases:
   diamond_nr:
     path: "${site_root}/diamond/clustered_nr.dmnd"
     approx_size_gb: 180.0
-    stage_to_jobfs_policy: "always"
-    recommended_jobfs_gb: 300.0
+    stage_to_jobfs_policy: "direct_gdata"
+    recommended_jobfs_gb: 20.0
     required_gadi_storage:
       - "gdata/xb25"
 
@@ -48,6 +48,14 @@ databases:
     approx_size_gb: 92.0
     stage_to_jobfs_policy: "direct_gdata"
     recommended_jobfs_gb: 150.0
+    required_gadi_storage:
+      - "gdata/xb25"
+
+  kraken2_hprc:
+    path: "${site_root}/kraken2/HPRC_db/"
+    approx_size_gb: 4.7
+    stage_to_jobfs_policy: "direct_gdata"
+    recommended_jobfs_gb: 10.0
     required_gadi_storage:
       - "gdata/xb25"
 
@@ -67,12 +75,50 @@ databases:
       - "gdata/xb25"
 
 hosts:
+  Anser_anser:
+    host_taxid: 8843
+    assembly: "bAnsAns1.hap1.1"
+    accession: "GCA_964211835.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Anser_anser/Anser_anser"
+    expected_host_class: "Aves"
+    sex_system: "ZW"
+    sex_check_supported: false
+
+  Eolophus_roseicapilla:
+    host_taxid: 176039
+    assembly: "ASM4020769v1"
+    accession: "GCA_040207695.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Eolophus_roseicapilla/Eolophus_roseicapilla"
+    expected_host_class: "Aves"
+    sex_check_supported: false
+
+  Equus_caballus:
+    host_taxid: 9796
+    assembly: "TB-T2T"
+    accession: "GCA_041296265.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Equus_caballus/Equus_caballus"
+    expected_host_class: "Mammalia"
+    sex_check_supported: false
+
+  Felis_catus:
+    host_taxid: 9685
+    assembly: "F.catus_OcraZ1_1.0"
+    accession: "GCA_051911835.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Felis_catus/Felis_catus"
+    expected_host_class: "Mammalia"
+    sex_system: "XY"
+    sex_check_supported: false
+
   Homo_sapiens:
     host_taxid: 9606
     assembly: "T2T-CHM13v2.0+IPD-IMGT-HLA-v3.55+MT"
     accession: "GCF_009914755.1"
     fcs_screened: true
-    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Homo_sapiens/Homo_sapiens_masked"
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Homo_sapiens/Homo_sapiens"
     expected_host_class: "Mammalia"
     sex_system: "XY"
     chrX: "NC_060947.1"
@@ -82,23 +128,40 @@ hosts:
     mito: "NC_012920.1"
     sex_check_supported: true
 
+  Nymphicus_hollandicus:
+    host_taxid: 13180
+    assembly: "ASM982343v2"
+    accession: "GCA_009823435.2"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Nymphicus_hollandicus/Nymphicus_hollandicus"
+    expected_host_class: "Aves"
+    sex_check_supported: false
+
+  Psittacula_echo:
+    host_taxid: 232653
+    assembly: "bPsiEch3.1"
+    accession: "GCA_963264785.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Psittacula_echo/Psittacula_echo"
+    expected_host_class: "Aves"
+    sex_check_supported: false
+
   Pteropus_alecto:
-    host_taxid: 9407
+    host_taxid: 9402
     assembly: "ASM32557v1"
     accession: "GCF_000325575.1"
     fcs_screened: true
-    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Pteropus_alecto/Pteropus_alecto_masked"
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Pteropus_alecto/Pteropus_alecto"
     expected_host_class: "Mammalia"
     sex_check_supported: false
 
-  Anser_anser:
-    host_taxid: 8843
-    assembly: "bAnsAns1.hap1.1"
-    accession: "GCA_964211835.1"
+  Rousettus_aegyptiacus:
+    host_taxid: 9407
+    assembly: "mRouAeg1.p"
+    accession: "GCF_014176215.1"
     fcs_screened: false
-    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Anser_anser/Anser_anser_masked"
-    expected_host_class: "Aves"
-    sex_system: "ZW"
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Rousettus_aegyptiacus/Rousettus_aegyptiacus"
+    expected_host_class: "Mammalia"
     sex_check_supported: false
 
   Sus_scrofa:
@@ -106,11 +169,20 @@ hosts:
     assembly: "Sscrofa11.1+IPD-MHC-v3.12"
     accession: "GCF_000003025.6"
     fcs_screened: true
-    hostile_masked_bowtie2_prefix: "${site_root}/bowtie2/hosts_masked/Sus_scrofa/Sus_scrofa_masked"
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Sus_scrofa/Sus_scrofa"
     expected_host_class: "Mammalia"
     sex_system: "XY"
     chrX: "NC_010461.5"
     chrY: "NC_010462.3"
+    sex_check_supported: false
+
+  Trichoglossus_moluccanus:
+    host_taxid: 1549204
+    assembly: "ASM4105322v1"
+    accession: "GCA_041053225.1"
+    fcs_screened: false
+    hostile_masked_bowtie2_prefix: "/g/data/on47/backup-db/bowtie2/Trichoglossus_moluccanus/Trichoglossus_moluccanus"
+    expected_host_class: "Aves"
     sex_check_supported: false
 
 containers:
@@ -120,5 +192,296 @@ containers:
   rrna: "ghcr.io/jsede/pathogen-disco-rrna:2.0.0"
   align: "ghcr.io/jsede/pathogen-disco-align:2.0.0"
   core: "ghcr.io/jsede/pathogen-disco-core:2.0.0"
+
+tier1_watchlist:
+  version: "2026.11.2"
+  source: "pathogen-disco-curated-default"
+  match_descendants: true
+  entries:
+    - taxid: 11266
+      scientific_name: "Filoviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Ebola, Marburg, Lloviu, Cuevavirus (BSL-4 hemorrhagic fevers)"
+    - taxid: 11617
+      scientific_name: "Arenaviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Lassa, Machupo, Junin, Guanarito, Sabia, LCMV"
+    - taxid: 1980415
+      scientific_name: "Nairoviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Crimean-Congo hemorrhagic fever virus"
+    - taxid: 1980413
+      scientific_name: "Hantaviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Hantaan, Sin Nombre, Andes, Dobrava"
+    - taxid: 1980418
+      scientific_name: "Phenuiviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Rift Valley fever virus, SFTSV/Dabie bandavirus"
+    - taxid: 1980416
+      scientific_name: "Peribunyaviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Oropouche, La Crosse, Ngari/Bunyamwera"
+    - taxid: 11158
+      scientific_name: "Paramyxoviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Hendra, Nipah, Measles, Menangle, Cedar"
+    - taxid: 260964
+      scientific_name: "Henipavirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Henipavirus genus (explicit high-priority zoonotic genus)"
+    - taxid: 3052223
+      scientific_name: "Henipavirus hendraense"
+      rank: "species"
+      category: "virus"
+      notes: "Hendra virus"
+    - taxid: 3052225
+      scientific_name: "Henipavirus nipahense"
+      rank: "species"
+      category: "virus"
+      notes: "Nipah virus"
+    - taxid: 11286
+      scientific_name: "Lyssavirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Rabies virus, Australian bat lyssavirus, Duvenhage, Mokola"
+    - taxid: 10242
+      scientific_name: "Orthopoxvirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Variola (smallpox), Mpox, Vaccinia, Cowpox"
+    - taxid: 11118
+      scientific_name: "Coronaviridae"
+      rank: "family"
+      category: "virus"
+      notes: "SARS-CoV-2, SARS-CoV, MERS-CoV, bat sarbeco/nobecoviruses"
+    - taxid: 3418604
+      scientific_name: "Betacoronavirus pandemicum"
+      rank: "species"
+      category: "virus"
+      notes: "SARS-CoV-2 / SARSr-CoV ICTV species"
+    - taxid: 1335626
+      scientific_name: "Middle East respiratory syndrome-related coronavirus"
+      rank: "isolate"
+      category: "virus"
+      notes: "MERS-CoV"
+    - taxid: 3044782
+      scientific_name: "Orthoflavivirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Yellow fever, Dengue, JEV, WNV, TBEV, Murray Valley, Zika (excludes Pegivirus/Pestivirus)"
+    - taxid: 11019
+      scientific_name: "Alphavirus"
+      rank: "genus"
+      category: "virus"
+      notes: "EEEV, VEEV, WEEV, Chikungunya, Ross River"
+    - taxid: 11308
+      scientific_name: "Orthomyxoviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Influenza A/B/C/D, Thogotovirus"
+    - taxid: 178830
+      scientific_name: "Bornaviridae"
+      rank: "family"
+      category: "virus"
+      notes: "Borna disease virus 1, variegated squirrel bornavirus 1"
+    - taxid: 1392
+      scientific_name: "Bacillus anthracis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Anthrax (Tier-1 Select Agent)"
+    - taxid: 632
+      scientific_name: "Yersinia pestis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Plague (Tier-1 Select Agent)"
+    - taxid: 263
+      scientific_name: "Francisella tularensis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Tularemia (Tier-1 Select Agent)"
+    - taxid: 13373
+      scientific_name: "Burkholderia mallei"
+      rank: "species"
+      category: "bacteria"
+      notes: "Glanders (Tier-1 Select Agent)"
+    - taxid: 28450
+      scientific_name: "Burkholderia pseudomallei"
+      rank: "species"
+      category: "bacteria"
+      notes: "Melioidosis (Tier-1 Select Agent)"
+    - taxid: 777
+      scientific_name: "Coxiella burnetii"
+      rank: "species"
+      category: "bacteria"
+      notes: "Q fever (Select Agent / notifiable)"
+    - taxid: 29459
+      scientific_name: "Brucella melitensis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (classical pathogenic Brucella)"
+    - taxid: 235
+      scientific_name: "Brucella abortus"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (classical pathogenic Brucella)"
+    - taxid: 29461
+      scientific_name: "Brucella suis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (classical pathogenic Brucella)"
+    - taxid: 36855
+      scientific_name: "Brucella canis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (canine/human pathogen)"
+    - taxid: 236
+      scientific_name: "Brucella ovis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (ovine pathogen)"
+    - taxid: 120577
+      scientific_name: "Brucella ceti"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (marine mammal pathogen)"
+    - taxid: 120576
+      scientific_name: "Brucella pinnipedialis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (marine mammal pathogen)"
+    - taxid: 1218315
+      scientific_name: "Brucella inopinata"
+      rank: "species"
+      category: "bacteria"
+      notes: "Brucellosis (atypical pathogenic Brucella)"
+    - taxid: 1773
+      scientific_name: "Mycobacterium tuberculosis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Tuberculosis (high-consequence notifiable)"
+    - taxid: 782
+      scientific_name: "Rickettsia prowazekii"
+      rank: "species"
+      category: "bacteria"
+      notes: "Epidemic typhus (Select Agent)"
+    - taxid: 784
+      scientific_name: "Orientia tsutsugamushi"
+      rank: "species"
+      category: "bacteria"
+      notes: "Scrub typhus"
+    - taxid: 1491
+      scientific_name: "Clostridium botulinum"
+      rank: "species"
+      category: "bacteria"
+      notes: "Botulism (Tier-1 Select Agent)"
+    - taxid: 666
+      scientific_name: "Vibrio cholerae"
+      rank: "species"
+      category: "bacteria"
+      notes: "Cholera (notifiable)"
+    - taxid: 173
+      scientific_name: "Leptospira interrogans"
+      rank: "species"
+      category: "bacteria"
+      notes: "Leptospirosis"
+    - taxid: 83554
+      scientific_name: "Chlamydia psittaci"
+      rank: "species"
+      category: "bacteria"
+      notes: "Psittacosis (zoonotic notifiable)"
+    - taxid: 487
+      scientific_name: "Neisseria meningitidis"
+      rank: "species"
+      category: "bacteria"
+      notes: "Meningococcal disease (sterile/CSF priority)"
+    - taxid: 1639
+      scientific_name: "Listeria monocytogenes"
+      rank: "species"
+      category: "bacteria"
+      notes: "Listeriosis (sterile/CSF priority)"
+    - taxid: 5833
+      scientific_name: "Plasmodium falciparum"
+      rank: "species"
+      category: "parasite"
+      notes: "Human malaria (falciparum)"
+    - taxid: 5855
+      scientific_name: "Plasmodium vivax"
+      rank: "species"
+      category: "parasite"
+      notes: "Human malaria (vivax)"
+    - taxid: 5858
+      scientific_name: "Plasmodium malariae"
+      rank: "species"
+      category: "parasite"
+      notes: "Human malaria (malariae)"
+    - taxid: 36330
+      scientific_name: "Plasmodium ovale"
+      rank: "species"
+      category: "parasite"
+      notes: "Human malaria (ovale; covers curtisi/wallikeri)"
+    - taxid: 5850
+      scientific_name: "Plasmodium knowlesi"
+      rank: "species"
+      category: "parasite"
+      notes: "Zoonotic/human malaria (knowlesi)"
+    - taxid: 5693
+      scientific_name: "Trypanosoma cruzi"
+      rank: "species"
+      category: "parasite"
+      notes: "Chagas disease"
+    - taxid: 5691
+      scientific_name: "Trypanosoma brucei"
+      rank: "species"
+      category: "parasite"
+      notes: "African trypanosomiasis (sleeping sickness)"
+    - taxid: 5658
+      scientific_name: "Leishmania"
+      rank: "genus"
+      category: "parasite"
+      notes: "Visceral/cutaneous leishmaniasis"
+    - taxid: 5811
+      scientific_name: "Toxoplasma gondii"
+      rank: "species"
+      category: "parasite"
+      notes: "Toxoplasmosis (neurotropic/congenital)"
+    - taxid: 5763
+      scientific_name: "Naegleria fowleri"
+      rank: "species"
+      category: "parasite"
+      notes: "Primary amoebic meningoencephalitis"
+    - taxid: 66527
+      scientific_name: "Balamuthia mandrillaris"
+      rank: "species"
+      category: "parasite"
+      notes: "Granulomatous amoebic encephalitis"
+    - taxid: 5207
+      scientific_name: "Cryptococcus neoformans"
+      rank: "species"
+      category: "fungi"
+      notes: "Cryptococcal meningitis"
+    - taxid: 498019
+      scientific_name: "Candidozyma auris"
+      rank: "species"
+      category: "fungi"
+      notes: "Candida auris (urgent AMR fungal threat)"
+    - taxid: 5501
+      scientific_name: "Coccidioides immitis"
+      rank: "species"
+      category: "fungi"
+      notes: "Coccidioidomycosis"
+    - taxid: 199306
+      scientific_name: "Coccidioides posadasii"
+      rank: "species"
+      category: "fungi"
+      notes: "Coccidioidomycosis"
 
 override_reasons: []

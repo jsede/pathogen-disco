@@ -116,6 +116,11 @@ workflow PATHOGEN_DISCO {
     def host_val = resolveParam('host', 'Homo_sapiens', cmd_line, pf_map, run_cfg_map, params).toString()
     def specimen_class_val = resolveParam('specimen_class', 'unspecified', cmd_line, pf_map, run_cfg_map, params).toString()
     def raw_rrna_engine = resolveParam('rrna_engine', 'ribodetector', cmd_line, pf_map, run_cfg_map, params)
+    def bad_rc_pub_key = ['publish_mode', 'publish-mode', 'publishMode'].find { k -> run_cfg_map.containsKey(k) }
+    if (bad_rc_pub_key != null) {
+        error "Unsupported key '${bad_rc_pub_key}' in --run_config: publish_mode cannot be configured via --run_config because Nextflow evaluates publishDir directives at process load time. Pass --publish_mode / --publish-mode on the CLI or via -params-file instead."
+    }
+    def raw_publish_mode = resolveParam('publish_mode', 'standard', cmd_line, pf_map, run_cfg_map, params)
     def allow_partial_batch_val = toBool(resolveParam('allow_partial_batch', false, cmd_line, pf_map, run_cfg_map, params, true))
     def stage_core_nt_val = toBool(resolveParam('stage_core_nt_to_jobfs', false, cmd_line, pf_map, run_cfg_map, params, true))
 
@@ -132,6 +137,11 @@ workflow PATHOGEN_DISCO {
     def rrna_engine_val = (raw_rrna_engine ?: 'ribodetector').toString().toLowerCase()
     if (!(rrna_engine_val in ['ribodetector', 'sortmerna'])) {
         error "Invalid --rrna_engine '${raw_rrna_engine}'. Allowed values: ribodetector, sortmerna."
+    }
+
+    def publish_mode_val = (raw_publish_mode == null ? 'standard' : raw_publish_mode.toString().trim().toLowerCase())
+    if (!(publish_mode_val in ['minimal', 'standard', 'full'])) {
+        error "Invalid --publish_mode '${raw_publish_mode}'. Allowed values: minimal, standard, full."
     }
 
     if (!params.samplesheet) {
@@ -229,18 +239,22 @@ workflow PATHOGEN_DISCO {
         stage_core_nt_val
     )
 
-    def ch_has_contigs_consensus = SCATTER_ALIGN.out.aligned_bundle
+    def ch_has_contigs_consensus = ch_asm_branched.has_contigs
+        .map { meta, fa, nc -> tuple(meta, fa) }
+        .join(SCATTER_ALIGN.out.aligned_bundle, by: 0)
         .join(GENE_CALLING.out.orf_map, by: 0)
         .join(QUANT_AND_UNASSEMBLED.out.abundance, by: 0)
         .join(QUANT_AND_UNASSEMBLED.out.per_base_coverage, by: 0)
         .join(QUANT_AND_UNASSEMBLED.out.unassembled, by: 0)
         .join(QC_SEX_AND_HOST_SUMMARY.out.sample_ctx, by: 0)
-        .map { meta, blastn_list, diamond_list, cdd_list, amr_tsv, univec_tsv, repeat_tsv, rdna_tsv, orf_map_pq, ab_tsv, cov_tsv, unasm_tsv, ctx_json ->
+        .map { meta, contigs_fa, blastn_list, diamond_blastp_list, diamond_blastx_list, cdd_list, amr_tsv, univec_tsv, repeat_tsv, rdna_tsv, orf_map_pq, ab_tsv, cov_tsv, unasm_tsv, ctx_json ->
             tuple(
                 meta,
                 true,
+                contigs_fa,
                 blastn_list,
-                diamond_list,
+                diamond_blastp_list,
+                diamond_blastx_list,
                 cdd_list,
                 orf_map_pq,
                 amr_tsv,
@@ -255,15 +269,17 @@ workflow PATHOGEN_DISCO {
         }
 
     def ch_zero_contigs_consensus = ch_asm_branched.zero_contigs
-        .map { meta, fa, nc -> tuple(meta) }
+        .map { meta, fa, nc -> tuple(meta, fa) }
         .join(QUANT_AND_UNASSEMBLED.out.abundance, by: 0)
         .join(QUANT_AND_UNASSEMBLED.out.per_base_coverage, by: 0)
         .join(QUANT_AND_UNASSEMBLED.out.unassembled, by: 0)
         .join(QC_SEX_AND_HOST_SUMMARY.out.sample_ctx, by: 0)
-        .map { meta, ab_tsv, cov_tsv, unasm_tsv, ctx_json ->
+        .map { meta, contigs_fa, ab_tsv, cov_tsv, unasm_tsv, ctx_json ->
             tuple(
                 meta,
                 false,
+                contigs_fa,
+                [],
                 [],
                 [],
                 [],
@@ -297,6 +313,7 @@ workflow PATHOGEN_DISCO {
         GATHER_CONSENSUS.out.contig_parquet.map { meta, f -> f }.collect(),
         BATCH_QC.out.adjusted_qcs.flatten().collect(),
         QC_SEX_AND_HOST_SUMMARY.out.sample_ctx.map { meta, f -> f }.collect(),
+        BATCH_QC.out.summary,
         PREFLIGHT.out.provenance
     )
 }

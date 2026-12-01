@@ -3,6 +3,11 @@ process REPEAT_SCREEN {
     label 'process_low'
     label 'container_align'
 
+    publishDir "${params.outdir}/evidence",
+        pattern: "*.repeat_screen.tsv",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
+
     input:
     tuple val(meta), path(contigs_fa)
     val manifest_sha256
@@ -12,7 +17,8 @@ process REPEAT_SCREEN {
     tuple val(meta), path("${meta.id}.repeat_screen.tsv"), emit: tsv
 
     script:
-    def repeat_fasta = manifest_map?.databases?.dfam_repeats?.dfam_host_repeats_fasta ?: ''
+    def rdb = manifest_map?.databases?.dfam_repeats ?: manifest_map?.databases?.repeat_screen
+    def repeat_fasta = rdb?.dfam_host_repeats_fasta ?: rdb?.path ?: ''
     """
     set -euo pipefail
     run_repeat_screen.sh \\

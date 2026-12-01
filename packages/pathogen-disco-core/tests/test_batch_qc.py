@@ -388,7 +388,8 @@ def test_batch_qc_partial_batch_controls_incomplete_and_coi_sex_propagation(tmp_
     assert qcs[0].can_certify_negative is False
     assert "BATCH_CONTROLS_INCOMPLETE" in qcs[0].qc_flags
     assert calls[0].confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE
-    assert "BATCH_CONTROLS_INCOMPLETE" in calls[0].qc_flags
+    assert "BATCH_CONTROLS_INCOMPLETE" not in calls[0].qc_flags
+    assert "BATCH_CONTROLS_INCOMPLETE" in calls[0].decision_trace
     written_summary = json.loads((out_dir / "batch_qc_summary.json").read_text(encoding="utf-8"))
     assert written_summary["coi_mismatches"] == ["S1"]
 
@@ -821,3 +822,32 @@ def test_index_hop_preserves_upstream_vector_quarantine(tmp_path: Path) -> None:
     clean = by_sid["Victim_Clean"]
     assert clean.quarantine_status == QuarantineStatus.INDEX_HOP_SUSPECT
     assert clean.donor_sample_id == "Donor"
+
+
+def test_batch_qc_bom_manifest_and_ani_matrix(tmp_path: Path) -> None:
+    """M1a: UTF-8 BOM on batch manifest CSV/TSV, JSON, and ANI matrix."""
+    bom_csv = tmp_path / "bom_manifest.csv"
+    bom_csv.write_bytes(
+        b"\xef\xbb\xbf"
+        + b"sample_id,batch_id,is_negative_control,status\nS1,B_BOM,false,COMPLETED\n"
+    )
+    loaded = _load_batch_manifest(bom_csv, "B_BOM")
+    assert [r.sample_id for r in loaded] == ["S1"]
+
+    bom_json = tmp_path / "bom_manifest.json"
+    bom_json.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps([{"sample_id": "S2", "batch_id": "B_BOM", "status": "COMPLETED"}]).encode(
+            "utf-8"
+        )
+    )
+    assert [r.sample_id for r in _load_batch_manifest(bom_json, "B_BOM")] == ["S2"]
+
+    bom_ani = tmp_path / "bom_ani.tsv"
+    bom_ani.write_bytes(
+        b"\xef\xbb\xbf" + b"taxid\tsample_a\tsample_b\tani_pct\n11072\tDonor\tVictim\t99.9\n"
+    )
+    from pathogen_disco.consensus.batch_qc import _load_ani_matrix
+
+    lookup = _load_ani_matrix(bom_ani)
+    assert lookup[(11072, "Donor", "Victim")] == pytest.approx(99.9)

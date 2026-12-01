@@ -67,7 +67,7 @@ def _write_bat_host_spec(path: Path) -> Path:
     return write_yaml(
         path,
         {
-            "host_taxid": 9407,
+            "host_taxid": 9402,
             "assembly": "ASM32557v1",
             "accession": "GCF_000325575.1",
             "fcs_screened": False,
@@ -316,11 +316,10 @@ def test_t3_02_preflight_to_report_provenance_round_trip(tmp_path: Path) -> None
     )
     assert rep_res.exit_code == 0, rep_res.output
     rep_json = json.loads(_find_report_json(rep_dir, "S_PROV").read_text(encoding="utf-8"))
-    emb_prov = json.loads((rep_dir / "provenance.json").read_text(encoding="utf-8"))
+    assert not (rep_dir / "provenance.json").exists()
     assert rep_json["provenance"]["manifest_sha256"] == pre_prov["manifest_sha256"]
     assert rep_json["provenance"]["mode"] == "clinical"
     assert rep_json["provenance"]["input_type"] == "rna"
-    assert emb_prov["manifest_sha256"] == pre_prov["manifest_sha256"]
 
 
 def test_t3_03_build_orf_map_to_consensus_dedup_and_nt_length(tmp_path: Path) -> None:
@@ -451,7 +450,7 @@ def test_t3_04_qc_host_to_batch_qc_coi_and_sex_discordance(tmp_path: Path) -> No
         tmp_path / "coi.pileup.tsv",
         [
             ["COI_9823", 150.0, 658, 0.44, 88.0, 580, 450, 440, 0.44, 148.0, 10.0],
-            ["COI_9407", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
+            ["COI_9402", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
         ],
     )
     coi_meta = write_metacoxi_metadata_tsv(
@@ -468,13 +467,13 @@ def test_t3_04_qc_host_to_batch_qc_coi_and_sex_discordance(tmp_path: Path) -> No
                 "host": "Sus scrofa",
             },
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Class": "Mammalia",
                 "Order": "Chiroptera",
                 "Family": "Pteropodidae",
                 "Genus": "Pteropus",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
         ],
@@ -781,7 +780,7 @@ def test_t3_05_consensus_to_batch_qc_index_hop_and_kitome(tmp_path: Path) -> Non
         qc_paths.append(
             write_json(
                 tmp_path / f"{sid}.qc.json",
-                make_qc_status(sid, host_coi_top_taxid=9407, host_coi_top_name="Pteropus alecto"),
+                make_qc_status(sid, host_coi_top_taxid=9402, host_coi_top_name="Pteropus alecto"),
             )
         )
 
@@ -868,7 +867,7 @@ def test_t3_05_consensus_to_batch_qc_index_hop_and_kitome(tmp_path: Path) -> Non
         )
     )
     assert outbreak[0]["quarantine_status"] == "CLEAN"
-    assert outbreak[0]["call_tier"] == "CONFIRMED_PATHOGEN"
+    assert outbreak[0]["call_tier"] == "CONFIRMED_VIRAL_DETECTION"
 
 
 def test_t3_06_batch_qc_to_report_controls_incomplete_banner_and_cap(tmp_path: Path) -> None:
@@ -1321,7 +1320,7 @@ def test_t3_09_wildlife_rna_quadrant_pooled_coi_bleed_and_prf_cov(tmp_path: Path
     pileup = write_pileup_tsv(
         tmp_path / "coi.pileup.tsv",
         [
-            ["COI_9407", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
+            ["COI_9402", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
             ["COI_9408", 38.0, 658, 0.42, 82.0, 540, 170, 170, 0.42, 36.0, 5.0],
             ["COI_9406", 34.0, 658, 0.42, 80.0, 520, 150, 150, 0.42, 32.0, 5.0],
         ],
@@ -1330,13 +1329,13 @@ def test_t3_09_wildlife_rna_quadrant_pooled_coi_bleed_and_prf_cov(tmp_path: Path
         tmp_path / "meta.tsv",
         [
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Class": "Mammalia",
                 "Order": "Chiroptera",
                 "Family": "Pteropodidae",
                 "Genus": "Pteropus",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
             {
@@ -1582,7 +1581,7 @@ def test_t3_10_wildlife_dna_quadrant_zw_sex_eve_and_adenovirus(tmp_path: Path) -
                 221,
                 1e-90,
                 380.0,
-                "9407",
+                "9402",
                 "Eukaryota",
             ],
             [
@@ -1712,7 +1711,7 @@ def test_t3_10_wildlife_dna_quadrant_zw_sex_eve_and_adenovirus(tmp_path: Path) -
     assert calls[186762]["quarantine_status"] == "EVE_ARTIFACT"
     assert calls[186762]["call_tier"] == "SUSPECTED_EVE"
     assert calls[10535]["quarantine_status"] == "CLEAN"
-    assert calls[10535]["call_tier"] == "CONFIRMED_PATHOGEN"
+    assert calls[10535]["call_tier"] == "CONFIRMED_VIRAL_DETECTION"
 
 
 def test_t3_11_preflight_db_override_to_consensus_cache_invalidation(tmp_path: Path) -> None:
@@ -2325,10 +2324,10 @@ def test_t3_14_aliases_batch_qc_to_report_nullable_taxid_round_trip(tmp_path: Pa
     rep_json = json.loads(_find_report_json(rep_dir, "S_ALIAS").read_text(encoding="utf-8"))
     all_calls = rep_json.get("calls", []) + rep_json.get("quarantined_calls", [])
     assert any(
-        c["taxid"] is None and (c.get("unresolved_taxid_key") or "").startswith("DELETED:")
+        c.get("taxid") is None and (c.get("unresolved_taxid_key") or "").startswith("DELETED:")
         for c in all_calls
     )
-    bleed = next(c for c in all_calls if c["taxid"] == 746128)
+    bleed = next(c for c in all_calls if c.get("taxid") == 746128)
     assert bleed["quarantine_status"] == "HOST_EXON_BLEED"
     assert bleed["contamination_status"] == "HOST_EXON_BLEED"
     assert bleed["call_tier"] == "QUARANTINED_HOST_BLEED"

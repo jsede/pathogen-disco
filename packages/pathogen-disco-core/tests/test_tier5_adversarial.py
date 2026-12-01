@@ -2264,7 +2264,7 @@ def test_consensus_parquet_writers_handle_more_than_100_rows_with_leading_nulls(
     assert contig_df.schema["final_taxid"] == pl.Int64
     assert taxon_df.schema["taxid"] == pl.Int64
     assert taxon_df.schema["tpm_nonhost_sum"] == pl.Float64
-    assert taxon_df.schema["estimated_genome_breadth_pct"] == pl.Float64
+    assert taxon_df.schema["max_contig_coverage_breadth_pct"] == pl.Float64
     assert taxon_df.schema["ictv_binomial"] == pl.Utf8
     assert taxon_df.schema["donor_sample_id"] == pl.Utf8
     assert taxon_df.schema["batch_ntc_ratio"] == pl.Float64
@@ -2343,9 +2343,14 @@ def test_consensus_parquet_writers_handle_more_than_100_rows_with_leading_nulls(
         sample_context_paths=[s1_ctx],
         out_dir=report_out,
     )
-    assert artifacts["provenance_json"].is_file()
+    assert "provenance_json" not in artifacts
+    assert not (report_out / "provenance.json").exists()
+    assert not (report_out / "sample_report.json").exists()
     report_json = json.loads((report_out / "S_H01.sample_report.json").read_text(encoding="utf-8"))
     assert report_json["n_contigs"] == len(records)
-    assert len(report_json["contig_decisions"]) == len(records)
+    assert report_json["contig_decisions_mode"] == "featured"
+    assert report_json["contig_decisions_total"] == len(records)
+    assert len(report_json["contig_decisions"]) < len(records)
+    assert any(d["contig_id"] == "ctg_900_virus" for d in report_json["contig_decisions"])
     assert len(report_json["calls"]) + len(report_json["quarantined_calls"]) == len(calls)
     assert any(c.get("ictv_binomial") == "Betacoronavirus pandemicum" for c in report_json["calls"])

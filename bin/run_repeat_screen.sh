@@ -26,7 +26,10 @@ if [ "${STUB_MODE}" = "true" ] || [ ! -s "${CONTIGS}" ] || [ -z "${REPEAT_FASTA}
     exit 0
 fi
 
-minimap2 -x asm20 -t "${THREADS}" "${REPEAT_FASTA}" "${CONTIGS}" > repeat_hits.paf || true
+export TMPDIR="${NXF_TASK_WORKDIR:-${PBS_JOBFS:-/tmp}}"
+[ -d "${TMPDIR}" ] || mkdir -p "${TMPDIR}"
+
+minimap2 -x asm20 -t "${THREADS}" "${REPEAT_FASTA}" "${CONTIGS}" > repeat_hits.paf
 
 if [ -s repeat_hits.paf ]; then
     awk -F'\t' '

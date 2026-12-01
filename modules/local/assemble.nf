@@ -3,6 +3,11 @@ process ASSEMBLE {
     label 'process_high_mem'
     label 'container_assemble'
 
+    publishDir "${params.outdir}/sequences",
+        pattern: "*.contigs.fa",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
+
     input:
     tuple val(meta), path(r1), path(r2), path(assembler_choice_json)
 
@@ -12,6 +17,7 @@ process ASSEMBLE {
     script:
     def min_len = (meta.input_type == 'rna') ? params.rna_min_contig_len : params.dna_min_contig_len
     def mem_gb = Math.max(4, (task.memory?.toGiga() ?: 32) as int)
+    def megahit_mem_bytes = Math.max(2L * 1024L * 1024L * 1024L, (((mem_gb * 0.90) as long) * 1024L * 1024L * 1024L))
     """
     set -euo pipefail
     ASSEMBLER=\$(python3 -c "import json; print(json.load(open('${assembler_choice_json}')).get('assembler', 'megahit'))")
@@ -34,13 +40,13 @@ process ASSEMBLE {
                 fi
             else
                 echo "WARN: rnaviralSPAdes produced no assembly for ${meta.id}; trying MEGAHIT fallback" >&2
-                megahit -1 "${r1}" -2 "${r2}" -t ${task.cpus} --min-contig-len ${min_len} -o megahit_out || true
+                megahit -1 "${r1}" -2 "${r2}" -t ${task.cpus} -m ${megahit_mem_bytes} --min-contig-len ${min_len} -o megahit_out
                 if [ -s megahit_out/final.contigs.fa ]; then
                     cp megahit_out/final.contigs.fa "\${RAW_FA}"
                 fi
             fi
         else
-            megahit -1 "${r1}" -2 "${r2}" -t ${task.cpus} --min-contig-len ${min_len} -o megahit_out || true
+            megahit -1 "${r1}" -2 "${r2}" -t ${task.cpus} -m ${megahit_mem_bytes} --min-contig-len ${min_len} -o megahit_out
             if [ -s megahit_out/final.contigs.fa ]; then
                 cp megahit_out/final.contigs.fa "\${RAW_FA}"
             fi

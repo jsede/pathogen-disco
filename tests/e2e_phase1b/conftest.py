@@ -45,6 +45,7 @@ EXPECTED_PROCESS_LABELS: tuple[str, ...] = (
     "process_high_mem",
     "process_blast_chunk",
     "process_diamond_chunk",
+    "process_cdd_chunk",
     "process_consensus",
     "process_batch_qc",
 )
@@ -1224,7 +1225,7 @@ def semantic_process_map() -> dict[str, str]:
             role_map[proc.name] = "diamond"
         elif "rpsblast" in bl or "rpsblast" in nl or "cdd" in nl:
             role_map[proc.name] = "rpsblast"
-        elif "fastp" in bl or "metacoxi" in bl or "hostile" in bl or "spikein" in bl or "bbduk" in bl:
+        elif "fastp" in bl or "metacoxi" in bl or "hostile" in bl or "spikein" in bl or "bbduk" in bl or "wildlife_handler" in nl:
             role_map[proc.name] = "qc_host"
     return role_map
 

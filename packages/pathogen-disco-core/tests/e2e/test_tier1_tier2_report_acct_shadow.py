@@ -316,9 +316,11 @@ def test_t1_f7_05_cohort_summary_tsv_and_embedded_provenance(tmp_path: Path) -> 
     with (out_dir / "cohort_summary.tsv").open("r", encoding="utf-8") as fh:
         cohort_rows = list(csv.DictReader(fh, delimiter="\t"))
     assert {r["sample_id"] for r in cohort_rows} == {"S1", "S2"}
-    out_prov = json.loads((out_dir / "provenance.json").read_text(encoding="utf-8"))
-    assert out_prov["manifest_sha256"] == "b" * 64
-    assert out_prov["batch_incomplete"] is True
+    assert not (out_dir / "provenance.json").exists()
+    for sid in ("S1", "S2"):
+        rep = json.loads((out_dir / f"{sid}.sample_report.json").read_text(encoding="utf-8"))
+        assert rep["provenance"]["manifest_sha256"] == "b" * 64
+        assert rep["provenance"]["batch_incomplete"] is True
 
 
 # ---------------------------------------------------------------------------

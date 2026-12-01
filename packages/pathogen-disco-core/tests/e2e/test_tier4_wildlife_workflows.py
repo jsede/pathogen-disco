@@ -55,7 +55,7 @@ def _write_bat_host_spec(path: Path) -> Path:
     return write_yaml(
         path,
         {
-            "host_taxid": 9407,
+            "host_taxid": 9402,
             "assembly": "ASM32557v1",
             "accession": "GCF_000325575.1",
             "fcs_screened": False,
@@ -317,7 +317,7 @@ def test_t4_02_wildlife_rna_unsequenced_bat_host_hsp70_orf_dedup_and_prf_cov(
                 write_json(
                     tmp_path / "qc.json",
                     make_qc_status(
-                        "S_BAT", host_coi_top_taxid=9407, host_coi_top_name="Pteropus alecto"
+                        "S_BAT", host_coi_top_taxid=9402, host_coi_top_name="Pteropus alecto"
                     ),
                 )
             ),
@@ -330,7 +330,7 @@ def test_t4_02_wildlife_rna_unsequenced_bat_host_hsp70_orf_dedup_and_prf_cov(
                         mode="wildlife",
                         input_type="rna",
                         declared_host_name="Pteropus_alecto",
-                        declared_host_taxid=9407,
+                        declared_host_taxid=9402,
                     ),
                 )
             ),
@@ -386,7 +386,7 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
         tmp_path / "metacoxi_cov.tsv",
         [
             ["COI_9823", 150.0, 658, 0.44, 88.0, 580, 450, 440, 0.44, 148.0, 10.0],
-            ["COI_9407", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
+            ["COI_9402", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
             ["COI_10090", 2.0, 658, 0.42, 6.0, 52, 1, 0, 0.42, 2.0, 0.5],
         ],
     )
@@ -402,13 +402,13 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
             "host": "Sus scrofa",
         },
         {
-            "Accession": "COI_9407",
+            "Accession": "COI_9402",
             "Class": "Mammalia",
             "Order": "Chiroptera",
             "Family": "Pteropodidae",
             "Genus": "Pteropus",
             "Species": "Pteropus alecto",
-            "Species_Taxid": 9407,
+            "Species_Taxid": 9402,
             "host": "Pteropus alecto",
         },
         {
@@ -587,7 +587,7 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
                 221,
                 1e-90,
                 380.0,
-                "9407",
+                "9402",
                 "Eukaryota",
             ],
             [
@@ -735,7 +735,7 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
                 write_json(
                     tmp_path / "qc_eve.json",
                     make_qc_status(
-                        "S_EVE", host_coi_top_taxid=9407, host_coi_top_name="Pteropus alecto"
+                        "S_EVE", host_coi_top_taxid=9402, host_coi_top_name="Pteropus alecto"
                     ),
                 )
             ),
@@ -748,7 +748,7 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
                         mode="wildlife",
                         input_type="dna",
                         declared_host_name="Pteropus_alecto",
-                        declared_host_taxid=9407,
+                        declared_host_taxid=9402,
                     ),
                 )
             ),
@@ -766,7 +766,7 @@ def test_t4_03_wildlife_dna_avian_zw_sexing_metacoxi_swap_and_eve_vs_virus(
     assert rep_res.exit_code == 0, rep_res.output
     rep_json = json.loads(_find_report_json(rep_dir, "S_EVE").read_text(encoding="utf-8"))
     assert any(
-        c["taxid"] == 10535 and c["call_tier"] == "CONFIRMED_PATHOGEN"
+        c["taxid"] == 10535 and c["call_tier"] == "CONFIRMED_VIRAL_DETECTION"
         for c in rep_json.get("calls", [])
     )
     assert any(
@@ -783,7 +783,7 @@ def test_t4_09_wildlife_batch_index_hop_kitome_pooled_coi_and_deleted_taxid(
     pooled_pileup = write_pileup_tsv(
         tmp_path / "pooled_coi.tsv",
         [
-            ["COI_9407", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
+            ["COI_9402", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
             ["COI_9408", 38.0, 658, 0.42, 82.0, 540, 170, 170, 0.42, 36.0, 5.0],
             ["COI_9406", 34.0, 658, 0.42, 80.0, 520, 150, 150, 0.42, 32.0, 5.0],
         ],
@@ -792,13 +792,13 @@ def test_t4_09_wildlife_batch_index_hop_kitome_pooled_coi_and_deleted_taxid(
         tmp_path / "pooled_meta.tsv",
         [
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Class": "Mammalia",
                 "Order": "Chiroptera",
                 "Family": "Pteropodidae",
                 "Genus": "Pteropus",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
             {
@@ -1200,7 +1200,7 @@ def test_t4_09_wildlife_batch_index_hop_kitome_pooled_coi_and_deleted_taxid(
                 write_json(
                     tmp_path / f"{sid}.qc.json",
                     make_qc_status(
-                        sid, host_coi_top_taxid=9407, host_coi_top_name="Pteropus alecto"
+                        sid, host_coi_top_taxid=9402, host_coi_top_name="Pteropus alecto"
                     ),
                 )
             )
@@ -1324,7 +1324,7 @@ def test_t4_09_wildlife_batch_index_hop_kitome_pooled_coi_and_deleted_taxid(
     )
     assert outbreak_calls[0]["quarantine_status"] == "CLEAN"
     assert outbreak_calls[0]["confidence_tier"] == "high_confidence"
-    assert outbreak_calls[0]["call_tier"] == "CONFIRMED_PATHOGEN"
+    assert outbreak_calls[0]["call_tier"] == "CONFIRMED_VIRAL_DETECTION"
 
     vnip_calls = extract_taxon_calls(
         json.loads((bqc_dir / "Victim_Nipah.taxon_summary.json").read_text(encoding="utf-8"))
@@ -1350,7 +1350,7 @@ def test_t4_09_wildlife_batch_index_hop_kitome_pooled_coi_and_deleted_taxid(
                         mode="wildlife",
                         input_type="rna",
                         declared_host_name="Pteropus_alecto",
-                        declared_host_taxid=9407,
+                        declared_host_taxid=9402,
                     ),
                 )
             ),

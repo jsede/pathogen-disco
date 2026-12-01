@@ -2,15 +2,32 @@
 
 from __future__ import annotations
 
+import gzip
+import io
+import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
 from polars.exceptions import PolarsError
 
+logger = logging.getLogger(__name__)
+
 
 class SchemaValidationError(ValueError):
     """Raised on tabular/Parquet schema, header, column-count, or coercion errors."""
+
+
+@dataclass(slots=True)
+class TsvIngestStats:
+    """Telemetry captured during resilient single-pass TSV ingestion."""
+
+    repaired_rows: int = 0
+    truncated_rows: int = 0
+    padded_rows: int = 0
+    utf8_lossy_detected: bool = False
+    utf8_lossy_cells: int = 0
 
 
 BLAST_OUTFMT6_COLS: list[str] = [
@@ -257,6 +274,34 @@ UNASSEMBLED_COLS: list[str] = [
     "rpm_total_reads",
 ]
 
+UNASSEMBLED_OPTIONAL_COLS: list[str] = [
+    "reads_sampled_for_verify",
+    "reads_aligned",
+    "reads_taxon_confirmed",
+    "verified_fraction",
+    "best_hit_evalue",
+    "is_tier1_alert",
+]
+
+UNASSEMBLED_EVIDENCE_SCHEMA: dict[str, pl.DataType] = {
+    "sample_id": pl.Utf8(),
+    "taxid": pl.Int64(),
+    "scientific_name": pl.Utf8(),
+    "read_pairs": pl.Int64(),
+    "distinct_kmer_positions": pl.Int64(),
+    "read_dispersion_kmer_bins": pl.Int64(),
+    "verified_by_alignment": pl.Boolean(),
+    "best_hit_taxid": pl.Int64(),
+    "best_pident": pl.Float64(),
+    "rpm_total_reads": pl.Float64(),
+    "reads_sampled_for_verify": pl.Int64(),
+    "reads_aligned": pl.Int64(),
+    "reads_taxon_confirmed": pl.Int64(),
+    "verified_fraction": pl.Float64(),
+    "best_hit_evalue": pl.Float64(),
+    "is_tier1_alert": pl.Boolean(),
+}
+
 BLAST_SCHEMA: dict[str, pl.DataType] = {
     "qseqid": pl.Utf8(),
     "qlen": pl.Int64(),
@@ -342,59 +387,425 @@ METACOXI_COVERAGE_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
-def _scan_named_tsv_header(path: Path) -> list[str] | None:
-    header_fields: list[str] | None = None
-    first_blank_line: int | None = None
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.rstrip("\r\n")
-            if stripped == "":
-                if header_fields is not None:
-                    raise SchemaValidationError(
-                        f"TSV schema mismatch in {path} at line {line_no}: "
-                        f"unexpected blank line (expected {len(header_fields)} columns)"
-                    )
-                if first_blank_line is None:
-                    first_blank_line = line_no
-                continue
-            if first_blank_line is not None:
-                raise SchemaValidationError(
-                    f"TSV schema mismatch in {path} at line {first_blank_line}: "
-                    f"unexpected leading blank line"
-                )
-            fields = stripped.split("\t")
-            if header_fields is None:
-                header_fields = fields
-            elif len(fields) != len(header_fields):
-                raise SchemaValidationError(
-                    f"TSV schema mismatch in {path} at line {line_no}: "
-                    f"expected {len(header_fields)} columns, got {len(fields)}"
-                )
-    return header_fields
+_NON_FINITE_NUM_TOKENS: frozenset[str] = frozenset({"na", "nan", "inf", "-inf", "+inf"})
 
 
 def _empty_df(schema: Mapping[str, pl.DataType]) -> pl.DataFrame:
     return pl.DataFrame(schema=dict(schema))
 
 
-def _read_raw_tsv(
+def _is_valid_numeric_token(token: str, expected_type: type[int] | type[float]) -> bool:
+    cleaned = token.strip()
+    if cleaned.lower() in _NON_FINITE_NUM_TOKENS:
+        return True
+    try:
+        if expected_type is int:
+            int(cleaned)
+        else:
+            float(cleaned)
+    except ValueError:
+        return False
+    return True
+
+
+def _row_matches_numeric_indices(
+    fields: Sequence[str],
+    numeric_field_indices: Mapping[int, type[int] | type[float]],
+) -> bool:
+    for idx, expected_type in numeric_field_indices.items():
+        if idx < len(fields) and not _is_valid_numeric_token(fields[idx], expected_type):
+            return False
+    return True
+
+
+def _try_repair_external_row(
+    fields: list[str],
+    *,
+    expected_len: int,
+    stitle_col_idx: int,
+    numeric_field_indices: Mapping[int, type[int] | type[float]],
+) -> list[str] | None:
+    extra = len(fields) - expected_len
+    if extra <= 0 or stitle_col_idx < 0 or stitle_col_idx >= expected_len:
+        return None
+    repaired_stitle = " ".join(fields[stitle_col_idx : stitle_col_idx + 1 + extra])
+    repaired = [
+        *fields[:stitle_col_idx],
+        repaired_stitle,
+        *fields[stitle_col_idx + 1 + extra :],
+    ]
+    if len(repaired) != expected_len:
+        return None
+    if not _row_matches_numeric_indices(repaired, numeric_field_indices):
+        return None
+    return repaired
+
+
+def _read_tsv_resilient(
     path: Path,
     *,
-    has_header: bool,
-    new_columns: Sequence[str] | None = None,
-) -> pl.DataFrame:
+    expected_cols: Sequence[str] | None = None,
+    allowed_col_counts: Mapping[int, Sequence[str]] | None = None,
+    required_cols: Sequence[str] | None = None,
+    empty_schema: Mapping[str, pl.DataType],
+    column_aliases: Mapping[str, str] | None = None,
+    has_header_hint: bool | None = None,
+    header_sentinel_col0: str | None = "qseqid",
+    stitle_col_idx: int | None = None,
+    numeric_field_indices: Mapping[int, type[int] | type[float]] | None = None,
+    tolerant_external: bool = False,
+    truncate_ragged_lines: bool = False,
+    tool_label: str = "TSV",
+    check_expected_header_exact: bool = False,
+) -> tuple[pl.DataFrame, TsvIngestStats]:
+    stats = TsvIngestStats()
+    if not path.exists():
+        raise FileNotFoundError(f"Evidence file not found: {path}")
+    if path.stat().st_size == 0:
+        return _empty_df(empty_schema), stats
+
+    num_validators: Mapping[int, type[int] | type[float]] = numeric_field_indices or {}
+
+    is_gz = path.suffix.lower() == ".gz"
+
+    if truncate_ragged_lines:
+        header_fields: list[str] | None = None
+        first_blank_line: int | None = None
+        if is_gz:
+            try:
+                with gzip.open(path, "rb") as gz_fh:
+                    raw_gz = gz_fh.read()
+            except (OSError, EOFError) as exc:
+                raise SchemaValidationError(f"Failed reading gzipped TSV {path}: {exc}") from exc
+            if len(raw_gz) == 0:
+                return _empty_df(empty_schema), stats
+            handle_ctx: io.TextIOWrapper = io.TextIOWrapper(
+                io.BytesIO(raw_gz), encoding="utf-8-sig", errors="replace"
+            )
+            ragged_csv_source: Path | io.BytesIO = io.BytesIO(raw_gz)
+        else:
+            handle_ctx = path.open("r", encoding="utf-8-sig", errors="replace")
+            ragged_csv_source = path
+        with handle_ctx as handle:
+            for line_no, raw_line in enumerate(handle, start=1):
+                stripped = raw_line.rstrip("\r\n")
+                if stripped == "":
+                    if first_blank_line is None:
+                        first_blank_line = line_no
+                    continue
+                if first_blank_line is not None:
+                    raise SchemaValidationError(
+                        f"{tool_label} schema mismatch in {path} at line {first_blank_line}: "
+                        "unexpected leading blank line"
+                    )
+                header_fields = stripped.split("\t")
+                break
+        if header_fields is None:
+            return _empty_df(empty_schema), stats
+
+        aliased_header = (
+            [column_aliases.get(col, col) for col in header_fields]
+            if column_aliases
+            else header_fields
+        )
+        if required_cols is not None:
+            missing = [col for col in required_cols if col not in aliased_header]
+            if missing:
+                raise SchemaValidationError(
+                    f"Missing required columns in {path}: {missing}. Found: {aliased_header}"
+                )
+        try:
+            df = pl.read_csv(
+                ragged_csv_source,
+                separator="\t",
+                has_header=True,
+                infer_schema_length=0,
+                quote_char=None,
+                encoding="utf8-lossy",
+                truncate_ragged_lines=True,
+            )
+        except (PolarsError, OSError, ValueError) as exc:
+            raise SchemaValidationError(f"Failed reading TSV {path}: {exc}") from exc
+        if column_aliases:
+            rename_map = {
+                src: dst
+                for src, dst in column_aliases.items()
+                if src in df.columns and dst not in df.columns
+            }
+            if rename_map:
+                df = df.rename(rename_map)
+        return df, stats
+
+    if is_gz:
+        try:
+            with gzip.open(path, "rb") as gz_fh:
+                raw = gz_fh.read()
+        except (OSError, EOFError) as exc:
+            raise SchemaValidationError(f"Failed reading gzipped TSV {path}: {exc}") from exc
+    else:
+        raw = path.read_bytes()
+    if len(raw) == 0:
+        return _empty_df(empty_schema), stats
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    if len(raw) == 0:
+        return _empty_df(empty_schema), stats
+
     try:
-        return pl.read_csv(
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        stats.utf8_lossy_detected = True
+
+    raw_lines = raw.splitlines()
+    first_nonempty_idx: int | None = None
+    first_blank_line = None
+    is_header = False
+    expected_len = 0
+    new_columns: list[str] | None = None
+    active_stitle_idx = stitle_col_idx
+    repaired_lines: list[bytes] = []
+    need_rebuild = False
+
+    for line_no, raw_ln in enumerate(raw_lines, start=1):
+        if raw_ln == b"":
+            if first_nonempty_idx is not None:
+                raise SchemaValidationError(
+                    f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                    f"unexpected blank line (expected {expected_len} columns)"
+                )
+            if first_blank_line is None:
+                first_blank_line = line_no
+            continue
+
+        if first_blank_line is not None:
+            raise SchemaValidationError(
+                f"{tool_label} schema mismatch in {path} at line {first_blank_line}: "
+                f"unexpected leading blank line"
+            )
+
+        if first_nonempty_idx is None:
+            first_nonempty_idx = line_no
+            first_text = raw_ln.decode("utf-8", errors="replace")
+            if "\ufffd" in first_text and stats.utf8_lossy_detected:
+                stats.utf8_lossy_cells += sum(
+                    1 for cell in first_text.split("\t") if "\ufffd" in cell
+                )
+            first_fields = first_text.split("\t")
+
+            if has_header_hint is True:
+                is_header = True
+            elif has_header_hint is False:
+                is_header = False
+            elif header_sentinel_col0 is not None:
+                is_header = first_fields[0] == header_sentinel_col0
+            else:
+                is_header = True
+
+            if is_header:
+                if expected_cols is not None:
+                    expected_len = len(expected_cols)
+                    if check_expected_header_exact and first_fields != list(expected_cols):
+                        raise SchemaValidationError(
+                            f"{tool_label} header mismatch in {path}: "
+                            f"expected {list(expected_cols)}, got {first_fields}"
+                        )
+                elif required_cols is not None:
+                    aliased = (
+                        [column_aliases.get(col, col) for col in first_fields]
+                        if column_aliases
+                        else first_fields
+                    )
+                    missing = [col for col in required_cols if col not in aliased]
+                    if missing:
+                        raise SchemaValidationError(
+                            f"Missing required columns in {path}: {missing}. Found: {aliased}"
+                        )
+                    expected_len = len(first_fields)
+                    if active_stitle_idx is None and "stitle" in aliased:
+                        active_stitle_idx = aliased.index("stitle")
+                else:
+                    expected_len = len(first_fields)
+                repaired_lines.append(raw_ln)
+                continue
+
+            # Headerless first line
+            if expected_cols is not None:
+                expected_len = len(expected_cols)
+                new_columns = list(expected_cols)
+            elif allowed_col_counts is not None:
+                n_fields = len(first_fields)
+                allowed_str = ", ".join(str(k) for k in sorted(allowed_col_counts))
+                if n_fields in allowed_col_counts and (
+                    not tolerant_external
+                    or not num_validators
+                    or _row_matches_numeric_indices(first_fields, num_validators)
+                ):
+                    expected_len = n_fields
+                    new_columns = list(allowed_col_counts[expected_len])
+                    if "stitle" in new_columns:
+                        active_stitle_idx = new_columns.index("stitle")
+                elif tolerant_external:
+                    repaired_match: tuple[int, list[str], int, list[str]] | None = None
+                    for cand_len in sorted(
+                        (k for k in allowed_col_counts if k < n_fields), reverse=True
+                    ):
+                        cand_cols = allowed_col_counts[cand_len]
+                        if "stitle" in cand_cols:
+                            cand_stitle_idx = list(cand_cols).index("stitle")
+                        elif active_stitle_idx is not None and active_stitle_idx < cand_len:
+                            cand_stitle_idx = active_stitle_idx
+                        else:
+                            continue
+                        repaired_row = _try_repair_external_row(
+                            first_fields,
+                            expected_len=cand_len,
+                            stitle_col_idx=cand_stitle_idx,
+                            numeric_field_indices=num_validators,
+                        )
+                        if repaired_row is not None:
+                            repaired_match = (
+                                cand_len,
+                                list(cand_cols),
+                                cand_stitle_idx,
+                                repaired_row,
+                            )
+                            break
+                    if repaired_match is not None:
+                        expected_len, new_columns, active_stitle_idx, repaired_row = repaired_match
+                        stats.repaired_rows += 1
+                        need_rebuild = True
+                        repaired_lines.append("\t".join(repaired_row).encode("utf-8"))
+                        continue
+                    if n_fields in allowed_col_counts:
+                        expected_len = n_fields
+                        new_columns = list(allowed_col_counts[expected_len])
+                        if "stitle" in new_columns:
+                            active_stitle_idx = new_columns.index("stitle")
+                    else:
+                        raise SchemaValidationError(
+                            f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                            f"expected {allowed_str} columns, got {n_fields}"
+                        )
+                else:
+                    raise SchemaValidationError(
+                        f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                        f"expected {allowed_str} columns, got {n_fields}"
+                    )
+            else:
+                expected_len = len(first_fields)
+
+            if len(first_fields) < expected_len:
+                raise SchemaValidationError(
+                    f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                    f"expected {expected_len} columns, got {len(first_fields)}"
+                )
+            if len(first_fields) > expected_len:
+                if tolerant_external and active_stitle_idx is not None:
+                    repaired = _try_repair_external_row(
+                        first_fields,
+                        expected_len=expected_len,
+                        stitle_col_idx=active_stitle_idx,
+                        numeric_field_indices=num_validators,
+                    )
+                    if repaired is None:
+                        raise SchemaValidationError(
+                            f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                            f"expected {expected_len} columns, got {len(first_fields)}"
+                        )
+                    stats.repaired_rows += 1
+                    need_rebuild = True
+                    repaired_lines.append("\t".join(repaired).encode("utf-8"))
+                else:
+                    raise SchemaValidationError(
+                        f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                        f"expected {expected_len} columns, got {len(first_fields)}"
+                    )
+            else:
+                repaired_lines.append(raw_ln)
+            continue
+
+        expected_tabs = expected_len - 1
+        tabs = raw_ln.count(b"\t")
+        if tabs == expected_tabs:
+            repaired_lines.append(raw_ln)
+            continue
+
+        got_cols = tabs + 1
+        if tabs < expected_tabs:
+            raise SchemaValidationError(
+                f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                f"expected {expected_len} columns, got {got_cols}"
+            )
+
+        if tolerant_external and active_stitle_idx is not None:
+            line_text = raw_ln.decode("utf-8", errors="replace")
+            fields = line_text.split("\t")
+            repaired = _try_repair_external_row(
+                fields,
+                expected_len=expected_len,
+                stitle_col_idx=active_stitle_idx,
+                numeric_field_indices=num_validators,
+            )
+            if repaired is None:
+                raise SchemaValidationError(
+                    f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                    f"expected {expected_len} columns, got {got_cols}"
+                )
+            stats.repaired_rows += 1
+            need_rebuild = True
+            repaired_lines.append("\t".join(repaired).encode("utf-8"))
+        else:
+            raise SchemaValidationError(
+                f"{tool_label} schema mismatch in {path} at line {line_no}: "
+                f"expected {expected_len} columns, got {got_cols}"
+            )
+
+    if first_nonempty_idx is None:
+        return _empty_df(empty_schema), stats
+
+    if stats.utf8_lossy_detected and stats.utf8_lossy_cells == 0:
+        for ln in repaired_lines:
+            try:
+                ln.decode("utf-8")
+            except UnicodeDecodeError:
+                text_ln = ln.decode("utf-8", errors="replace")
+                stats.utf8_lossy_cells += sum(1 for cell in text_ln.split("\t") if "\ufffd" in cell)
+
+    if stats.repaired_rows > 0 or stats.utf8_lossy_detected:
+        logger.warning(
+            "%s TSV ingestion resilience applied to %s: repaired_rows=%d, utf8_lossy=%s, utf8_lossy_cells=%d",
+            tool_label,
             path,
+            stats.repaired_rows,
+            stats.utf8_lossy_detected,
+            stats.utf8_lossy_cells,
+        )
+
+    csv_source = b"\n".join(repaired_lines) + b"\n" if need_rebuild else raw
+    try:
+        df = pl.read_csv(
+            csv_source,
             separator="\t",
-            has_header=has_header,
-            new_columns=list(new_columns) if new_columns is not None else None,
+            has_header=is_header,
+            new_columns=new_columns if not is_header else None,
             infer_schema_length=0,
             quote_char=None,
+            encoding="utf8-lossy",
             truncate_ragged_lines=False,
         )
     except (PolarsError, OSError, ValueError) as exc:
         raise SchemaValidationError(f"Failed reading TSV {path}: {exc}") from exc
+
+    if column_aliases:
+        rename_map = {
+            src: dst
+            for src, dst in column_aliases.items()
+            if src in df.columns and dst not in df.columns
+        }
+        if rename_map:
+            df = df.rename(rename_map)
+
+    return df, stats
 
 
 def _cast_and_check_coercion(
@@ -412,9 +823,14 @@ def _cast_and_check_coercion(
         return df.with_columns(exprs) if exprs else df
 
     cast_exprs: list[pl.Expr] = []
+    pre_nonempty_masks: dict[str, pl.Expr] = {}
     for col, dtype in numeric_types.items():
         if col not in df.columns:
             continue
+        if col not in required_numeric_cols and df.schema[col] == pl.Utf8:
+            pre_nonempty_masks[col] = pl.col(col).is_not_null() & (
+                pl.col(col).str.strip_chars().str.len_chars() > 0
+            )
         if df.schema[col] == dtype:
             continue
         if df.schema[col] == pl.Utf8:
@@ -423,6 +839,7 @@ def _cast_and_check_coercion(
             cast_exprs.append(pl.col(col).cast(dtype, strict=False))
 
     casted = df.with_columns(cast_exprs) if cast_exprs else df
+    required_set = set(required_numeric_cols)
     for col in required_numeric_cols:
         if col not in casted.columns:
             continue
@@ -442,6 +859,17 @@ def _cast_and_check_coercion(
             raise SchemaValidationError(
                 f"Numeric coercion failure (Null or non-numeric / Null or non-finite values: "
                 f"{invalid_count}/{casted.height} rows) in column '{col}' of {path}"
+            )
+    for col, nonempty_expr in pre_nonempty_masks.items():
+        if col in required_set or col not in casted.columns:
+            continue
+        bad_opt = int(df.select((nonempty_expr & casted[col].is_null()).sum()).item())
+        if bad_opt > 0:
+            logger.warning(
+                "Coerced %d non-empty unparseable value(s) to null in optional numeric column '%s' of %s",
+                bad_opt,
+                col,
+                path,
             )
     return casted
 
@@ -505,54 +933,22 @@ def _read_outfmt6_strict(
     empty_schema: Mapping[str, pl.DataType],
     numeric_types: Mapping[str, pl.DataType],
     required_numeric_cols: Sequence[str],
+    stitle_col_idx: int | None = None,
+    numeric_field_indices: Mapping[int, type[int] | type[float]] | None = None,
+    tolerant_external: bool = False,
 ) -> pl.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(f"Evidence file not found: {path}")
-    if path.stat().st_size == 0:
-        return _empty_df(empty_schema)
-
-    expected_len = len(expected_cols)
-    first_fields: list[str] | None = None
-    first_blank_line: int | None = None
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.rstrip("\r\n")
-            if stripped == "":
-                if first_fields is not None:
-                    raise SchemaValidationError(
-                        f"{tool_label} outfmt 6 schema mismatch in {path} at line {line_no}: "
-                        f"unexpected blank line (expected {expected_len} columns)"
-                    )
-                if first_blank_line is None:
-                    first_blank_line = line_no
-                continue
-            if first_blank_line is not None:
-                raise SchemaValidationError(
-                    f"{tool_label} outfmt 6 schema mismatch in {path} at line {first_blank_line}: "
-                    f"unexpected leading blank line (expected {expected_len} columns)"
-                )
-            fields = stripped.split("\t")
-            if len(fields) != expected_len:
-                raise SchemaValidationError(
-                    f"{tool_label} outfmt 6 schema mismatch in {path} at line {line_no}: "
-                    f"expected {expected_len} columns, got {len(fields)}"
-                )
-            if first_fields is None:
-                first_fields = fields
-
-    if first_fields is None:
-        return _empty_df(empty_schema)
-
-    is_header = first_fields[0] == "qseqid"
-    if is_header and first_fields != list(expected_cols):
-        raise SchemaValidationError(
-            f"{tool_label} header mismatch in {path}: expected {list(expected_cols)}, got {first_fields}"
-        )
-
-    df = _read_raw_tsv(
+    df, _ = _read_tsv_resilient(
         path,
-        has_header=is_header,
-        new_columns=None if is_header else expected_cols,
+        expected_cols=expected_cols,
+        empty_schema=empty_schema,
+        has_header_hint=None,
+        header_sentinel_col0="qseqid",
+        stitle_col_idx=stitle_col_idx,
+        numeric_field_indices=numeric_field_indices,
+        tolerant_external=tolerant_external,
+        truncate_ragged_lines=False,
+        tool_label=f"{tool_label} outfmt 6",
+        check_expected_header_exact=True,
     )
     if df.height == 0:
         return _empty_df(empty_schema)
@@ -589,6 +985,19 @@ def read_blast_hits(path: Path) -> pl.DataFrame:
             "evalue",
             "bitscore",
         ],
+        stitle_col_idx=3,
+        numeric_field_indices={
+            1: int,
+            4: float,
+            5: int,
+            6: int,
+            7: int,
+            8: int,
+            9: int,
+            10: float,
+            11: float,
+        },
+        tolerant_external=True,
     )
     if df.height == 0:
         return df
@@ -633,6 +1042,19 @@ def read_diamond_hits(path: Path) -> pl.DataFrame:
             "evalue",
             "bitscore",
         ],
+        stitle_col_idx=3,
+        numeric_field_indices={
+            1: int,
+            4: float,
+            5: int,
+            6: int,
+            7: int,
+            8: int,
+            9: int,
+            10: float,
+            11: float,
+        },
+        tolerant_external=True,
     )
     if df.height == 0:
         return df
@@ -665,6 +1087,15 @@ def read_cdd_hits(path: Path) -> pl.DataFrame:
             "pident": pl.Float64(),
         },
         required_numeric_cols=["qstart", "qend", "evalue", "bitscore", "pident"],
+        stitle_col_idx=4,
+        numeric_field_indices={
+            1: int,
+            2: int,
+            5: float,
+            6: float,
+            7: float,
+        },
+        tolerant_external=True,
     )
     if df.height == 0:
         return df
@@ -678,67 +1109,34 @@ def read_univec_hits(path: Path) -> pl.DataFrame:
     """Read UniVec_Core hits (12-col standard, 13-col DIAMOND, or 14-col BLAST outfmt 6)."""
     if not path.exists():
         raise FileNotFoundError(f"UniVec file not found: {path}")
-    if path.stat().st_size == 0:
-        return _empty_df(UNIVEC_SCHEMA)
-
     col_map: dict[int, list[str]] = {
         12: UNIVEC_COLS,
         13: DIAMOND_OUTFMT6_COLS,
         14: BLAST_OUTFMT6_COLS,
     }
-    first_fields: list[str] | None = None
-    first_blank_line: int | None = None
-    is_header = False
-    expected_len = 0
-
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line_no, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.rstrip("\r\n")
-            if stripped == "":
-                if first_fields is not None:
-                    raise SchemaValidationError(
-                        f"UniVec outfmt 6 schema mismatch in {path} at line {line_no}: "
-                        f"unexpected blank line (expected {expected_len} columns)"
-                    )
-                if first_blank_line is None:
-                    first_blank_line = line_no
-                continue
-            if first_blank_line is not None:
-                raise SchemaValidationError(
-                    f"UniVec outfmt 6 schema mismatch in {path} at line {first_blank_line}: "
-                    f"unexpected leading blank line"
-                )
-            fields = stripped.split("\t")
-            if first_fields is None:
-                first_fields = fields
-                is_header = fields[0] == "qseqid"
-                if is_header:
-                    missing = [col for col in UNIVEC_REQUIRED_COLS if col not in fields]
-                    if missing:
-                        raise SchemaValidationError(
-                            f"UniVec header missing required columns in {path}: {missing}"
-                        )
-                    expected_len = len(fields)
-                else:
-                    if len(fields) not in col_map:
-                        raise SchemaValidationError(
-                            f"UniVec outfmt 6 schema mismatch in {path} at line {line_no}: "
-                            f"expected 12, 13, or 14 columns, got {len(fields)}"
-                        )
-                    expected_len = len(fields)
-            elif len(fields) != expected_len:
-                raise SchemaValidationError(
-                    f"UniVec outfmt 6 schema mismatch in {path} at line {line_no}: "
-                    f"expected {expected_len} columns, got {len(fields)}"
-                )
-
-    if first_fields is None:
-        return _empty_df(UNIVEC_SCHEMA)
-
-    if is_header:
-        df = _read_raw_tsv(path, has_header=True)
-    else:
-        df = _read_raw_tsv(path, has_header=False, new_columns=col_map[expected_len])
+    df, _ = _read_tsv_resilient(
+        path,
+        allowed_col_counts=col_map,
+        required_cols=UNIVEC_REQUIRED_COLS,
+        empty_schema=UNIVEC_SCHEMA,
+        has_header_hint=None,
+        header_sentinel_col0="qseqid",
+        stitle_col_idx=3,
+        numeric_field_indices={
+            1: int,
+            4: float,
+            5: int,
+            6: int,
+            7: int,
+            8: int,
+            9: int,
+            10: float,
+            11: float,
+        },
+        tolerant_external=True,
+        truncate_ragged_lines=False,
+        tool_label="UniVec outfmt 6",
+    )
 
     if df.height == 0:
         return _empty_df(UNIVEC_SCHEMA)
@@ -784,6 +1182,8 @@ def _read_named_tsv_or_parquet(
     required_numeric_cols: Sequence[str],
     boolean_cols: Sequence[str] = (),
     column_aliases: Mapping[str, str] | None = None,
+    truncate_ragged_lines: bool = False,
+    optional_required_numeric_cols: Sequence[str] = (),
 ) -> pl.DataFrame:
     if not path.exists():
         raise FileNotFoundError(f"Evidence file not found: {path}")
@@ -795,25 +1195,30 @@ def _read_named_tsv_or_parquet(
             df = pl.read_parquet(path)
         except (PolarsError, OSError, ValueError) as exc:
             raise SchemaValidationError(f"Failed reading Parquet {path}: {exc}") from exc
+        if column_aliases:
+            rename_map = {
+                src: dst
+                for src, dst in column_aliases.items()
+                if src in df.columns and dst not in df.columns
+            }
+            if rename_map:
+                df = df.rename(rename_map)
+        missing = [col for col in required_cols if col not in df.columns]
+        if missing:
+            raise SchemaValidationError(
+                f"Missing required columns in {path}: {missing}. Found: {df.columns}"
+            )
     else:
-        header_fields = _scan_named_tsv_header(path)
-        if header_fields is None:
-            return _empty_df(empty_schema)
-        df = _read_raw_tsv(path, has_header=True)
-
-    if column_aliases:
-        rename_map = {
-            src: dst
-            for src, dst in column_aliases.items()
-            if src in df.columns and dst not in df.columns
-        }
-        if rename_map:
-            df = df.rename(rename_map)
-
-    missing = [col for col in required_cols if col not in df.columns]
-    if missing:
-        raise SchemaValidationError(
-            f"Missing required columns in {path}: {missing}. Found: {df.columns}"
+        df, _ = _read_tsv_resilient(
+            path,
+            required_cols=required_cols,
+            empty_schema=empty_schema,
+            column_aliases=column_aliases,
+            has_header_hint=True,
+            header_sentinel_col0=None,
+            tolerant_external=False,
+            truncate_ragged_lines=truncate_ragged_lines,
+            tool_label="TSV",
         )
 
     if df.height == 0:
@@ -823,7 +1228,12 @@ def _read_named_tsv_or_parquet(
                 full_schema[col] = pl.Utf8()
         return _empty_df(full_schema)
 
-    casted = _cast_and_check_coercion(df, numeric_types, required_numeric_cols, path)
+    effective_required_numeric = list(required_numeric_cols)
+    for opt_col in optional_required_numeric_cols:
+        if opt_col in df.columns and opt_col not in effective_required_numeric:
+            effective_required_numeric.append(opt_col)
+
+    casted = _cast_and_check_coercion(df, numeric_types, effective_required_numeric, path)
 
     bool_exprs: list[pl.Expr] = []
     for col in boolean_cols:
@@ -1020,7 +1430,8 @@ def read_metacoxi_metadata(path: Path) -> pl.DataFrame:
             "Species_Taxid": pl.Int64(),
             "MitochondrialGeneticCode": pl.Int64(),
         },
-        required_numeric_cols=["Sequence_Length", "Species_Taxid", "MitochondrialGeneticCode"],
+        required_numeric_cols=[],
+        truncate_ragged_lines=True,
     )
 
 
@@ -1106,18 +1517,7 @@ def read_unassembled_evidence(path: Path) -> pl.DataFrame:
     df = _read_named_tsv_or_parquet(
         path,
         required_cols=UNASSEMBLED_COLS,
-        empty_schema={
-            "sample_id": pl.Utf8(),
-            "taxid": pl.Int64(),
-            "scientific_name": pl.Utf8(),
-            "read_pairs": pl.Int64(),
-            "distinct_kmer_positions": pl.Int64(),
-            "read_dispersion_kmer_bins": pl.Int64(),
-            "verified_by_alignment": pl.Boolean(),
-            "best_hit_taxid": pl.Int64(),
-            "best_pident": pl.Float64(),
-            "rpm_total_reads": pl.Float64(),
-        },
+        empty_schema=UNASSEMBLED_EVIDENCE_SCHEMA,
         numeric_types={
             "taxid": pl.Int64(),
             "read_pairs": pl.Int64(),
@@ -1126,6 +1526,11 @@ def read_unassembled_evidence(path: Path) -> pl.DataFrame:
             "best_hit_taxid": pl.Int64(),
             "best_pident": pl.Float64(),
             "rpm_total_reads": pl.Float64(),
+            "reads_sampled_for_verify": pl.Int64(),
+            "reads_aligned": pl.Int64(),
+            "reads_taxon_confirmed": pl.Int64(),
+            "verified_fraction": pl.Float64(),
+            "best_hit_evalue": pl.Float64(),
         },
         required_numeric_cols=[
             "taxid",
@@ -1136,7 +1541,13 @@ def read_unassembled_evidence(path: Path) -> pl.DataFrame:
             "best_pident",
             "rpm_total_reads",
         ],
-        boolean_cols=["verified_by_alignment"],
+        optional_required_numeric_cols=[
+            "reads_sampled_for_verify",
+            "reads_aligned",
+            "reads_taxon_confirmed",
+            "verified_fraction",
+        ],
+        boolean_cols=["verified_by_alignment", "is_tier1_alert"],
     )
     if df.height > 0:
         _check_nonnegative_cols(
@@ -1148,8 +1559,22 @@ def read_unassembled_evidence(path: Path) -> pl.DataFrame:
                 "read_dispersion_kmer_bins",
                 "best_pident",
                 "rpm_total_reads",
+                "reads_sampled_for_verify",
+                "reads_aligned",
+                "reads_taxon_confirmed",
+                "verified_fraction",
+                "best_hit_evalue",
             ],
         )
+        if "verified_fraction" in df.columns:
+            bad_frac = df.filter(
+                pl.col("verified_fraction").is_not_null()
+                & (pl.col("verified_fraction") > 1.0 + 1e-9)
+            ).height
+            if bad_frac > 0:
+                raise SchemaValidationError(
+                    f"Range invariant violation in {path}: 'verified_fraction' must be <= 1.0 ({bad_frac} rows)"
+                )
     return df
 
 

@@ -17,7 +17,7 @@ from pydantic import (
     model_validator,
 )
 
-from pathogen_disco.schemas.config import InputType, RunMode, SpecimenClass
+from pathogen_disco.schemas.config import InputType, RunMode, SampleContext, SpecimenClass
 
 
 class KingdomGroup(StrEnum):
@@ -125,6 +125,7 @@ class EvidenceBasis(StrEnum):
     READ_ONLY_VERIFIED = "read_only_verified"
     READ_ONLY_KMER = "read_only_kmer"
     RRNA_MARKER_ONLY = "rrna_marker_only"
+    NO_HIT = "no_hit"
 
 
 EMPTY_RUN_STATUS: str = "COMPLETED_NO_CONTIGS"
@@ -138,7 +139,6 @@ CALL_TIER_ALIASES: dict[str, str] = {
     "QUARANTINED_KITOME": "QUARANTINED_KITOME_NTC",
     "CHIMERIC_REVIEW": "QUARANTINED_CHIMERA",
     "QUARANTINED_VECTOR_OR_SPIKEIN": "QUARANTINED_VECTOR_ARTIFACT",
-    "LOW_CONFIDENCE_READ_CANDIDATE": "TRACE_ALERT_REVIEW",
     "MARKER_ONLY_REVIEW": "LOW_CONFIDENCE_CANDIDATE",
 }
 
@@ -225,8 +225,14 @@ def compute_call_tier(
     is_spikein_artifact: bool = False,
     is_split_daughter: bool = False,
     is_tier1_alert: bool = False,
+    mode: RunMode | None = None,
+    specimen_class: SpecimenClass = SpecimenClass.UNSPECIFIED,
+    is_curated_pathogen: bool = False,
+    clinical_context_flag: str | None = None,
+    has_viral_hallmark: bool = False,
 ) -> str:
     """Compute discriminated call_tier string from orthogonal v2.0 state."""
+    _ = total_reads_attributed
     if quarantine_status != QuarantineStatus.CLEAN:
         if quarantine_status == QuarantineStatus.INDEX_HOP_SUSPECT:
             return "QUARANTINED_INDEX_HOP"
@@ -265,27 +271,72 @@ def compute_call_tier(
 
     if kingdom_group == KingdomGroup.HOST_METAZOA:
         return "HOST_BACKGROUND"
+    if kingdom_group == KingdomGroup.OTHER_EUK:
+        return "BACKGROUND_EUKARYOTE"
+    if kingdom_group == KingdomGroup.UNCLASSIFIED:
+        return "UNCLASSIFIED_BACKGROUND"
 
     if (
         is_split_daughter or "derived_from_chimeric_split" in warnings
     ) and confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE:
         return "SPLIT_LOW_CONFIDENCE"
 
+    trace_set = set(decision_trace)
+    warning_set = set(warnings)
+
     if evidence_basis == EvidenceBasis.READ_ONLY_VERIFIED:
         if confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE:
             return "PROBABLE_UNASSEMBLED"
-        if (
+        tier1_verified = (
             is_tier1_alert
-            or (1 <= total_reads_attributed <= 4)
-            or "HIGH_CONSEQUENCE_TRACE_ALERT" in warnings
-        ):
+            or any(str(flag).startswith("TIER1_ALERT:") for flag in decision_trace)
+            or "HIGH_CONSEQUENCE_TRACE_ALERT" in warning_set
+        )
+        if tier1_verified:
             return "TRACE_ALERT_REVIEW"
         return "LOW_CONFIDENCE_READ_CANDIDATE"
 
-    if confidence_tier == ConfidenceTier.HIGH_CONFIDENCE:
-        return "CONFIRMED_PATHOGEN"
-    if confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE:
-        return "PROBABLE_PATHOGEN"
+    effective_mode = mode if mode is not None else RunMode.CLINICAL
+    is_wildlife_or_non_sterile = (
+        effective_mode == RunMode.WILDLIFE or specimen_class == SpecimenClass.NON_STERILE
+    )
+
+    if not is_wildlife_or_non_sterile:
+        if confidence_tier == ConfidenceTier.HIGH_CONFIDENCE:
+            return "CONFIRMED_PATHOGEN"
+        if confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE:
+            return "PROBABLE_PATHOGEN"
+        return "LOW_CONFIDENCE_CANDIDATE"
+
+    if kingdom_group == KingdomGroup.VIRUSES:
+        if confidence_tier == ConfidenceTier.HIGH_CONFIDENCE:
+            return "CONFIRMED_VIRAL_DETECTION"
+        if confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE:
+            if "NOVEL_LINEAGE_CANDIDATE" in trace_set or "DIVERGENT_VIRAL_HALLMARK" in trace_set:
+                return "DIVERGENT_VIRAL_CANDIDATE"
+            return "PROBABLE_VIRAL_CANDIDATE"
+        if evidence_basis != EvidenceBasis.RRNA_MARKER_ONLY and (
+            has_viral_hallmark
+            or "DIVERGENT_VIRAL_HALLMARK" in trace_set
+            or "NOVEL_LINEAGE_CANDIDATE" in trace_set
+        ):
+            return "DIVERGENT_VIRAL_CANDIDATE"
+        return "LOW_CONFIDENCE_CANDIDATE"
+
+    if kingdom_group == KingdomGroup.EUK_PARASITE or is_curated_pathogen or is_tier1_alert:
+        if confidence_tier == ConfidenceTier.HIGH_CONFIDENCE:
+            return "CONFIRMED_PATHOGEN"
+        if confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE:
+            return "PROBABLE_PATHOGEN"
+        return "LOW_CONFIDENCE_CANDIDATE"
+
+    if clinical_context_flag == "COMMENSAL_FLORA":
+        return "COMMENSAL_BACKGROUND"
+    if confidence_tier in {
+        ConfidenceTier.HIGH_CONFIDENCE,
+        ConfidenceTier.MODERATE_CONFIDENCE,
+    }:
+        return "DETECTED_ORGANISM"
     return "LOW_CONFIDENCE_CANDIDATE"
 
 
@@ -373,6 +424,131 @@ class CompetingTaxon(BaseModel):
     representative_sseqid: str
 
 
+_HOUSEKEEPING_DOMAIN_ACCESSIONS: frozenset[str] = frozenset(
+    {
+        "cog0050",
+        "cog0085",
+        "cog0459",
+        "pfam00012",
+        "pfam00022",
+        "pfam00091",
+        "pfam02800",
+        "pfam00240",
+        "pf00012",
+        "pf00022",
+        "pf00091",
+        "pf02800",
+        "pf00240",
+    }
+)
+
+_HOUSEKEEPING_DOMAIN_TITLE_RE = re.compile(
+    r"\b(?:hsp70|heat\s+shock\s+70|ef-?tu|elongation\s+factor\s+tu|rpob|groel|chaperonin|"
+    r"actin|tubulin|gapdh|ubiquitin|histone)\b",
+    re.IGNORECASE,
+)
+
+_HOUSEKEEPING_DOMAIN_EXCLUSION_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"ubiquitin[-_\s]+like|"
+    r"cleaving[-_\s]+ubiquitin|"
+    r"deubiquitin\w*|"
+    r"(?:(?:papain|3c|chymotrypsin)[-_\s]+like|ubiquitin(?:[-_\s]+(?:specific|cleaving))?)[-_\s]+proteases?|"
+    r"macro\s*domains?"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_NON_VIRAL_CELLULAR_DOMAIN_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"(?:non|anti)[-_\s]*vir(?:al|us|uses)|"
+    r"dna[-_\s]+directed[-_\s]+rna[-_\s]+polymerases?|"
+    r"dna[-_\s]+dependent[-_\s]+rna[-_\s]+polymerases?|"
+    r"rna[-_\s]+polymerase[-_\s]+subunits?|"
+    r"rna[-_\s]+polymerase[-_\s]+(?:sporulation[-_\s]+)?(?:sigma|factor)|"
+    r"dna[-_\s]+polymerases?|"
+    r"beta[-_\s]?lactamases?|"
+    r"cell[-_\s]+envelopes?|"
+    r"outer[-_\s]+membranes?|"
+    r"dead(?:/(?:deah|h))?[-_\s]?box|"
+    r"atp[-_\s]+dependent[-_\s]+(?:rna[-_\s]+|dna[-_\s]+)?helicases?|"
+    r"dna[-_\s]+helicases?|"
+    r"(?:dna|rna)(?:[-_\s]+(?:and|or)[-_\s]+|[-_\s]*/[-_\s]*)(?:dna|rna)[-_\s]+helicases?|"
+    r"cog0513|srmb|"
+    r"transposases?|"
+    r"integrases?|"
+    r"synaptic[-_\s]+vesicle[-_\s]+glycoproteins?|"
+    r"p[-_\s]?glycoproteins?"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_VIRAL_DOMAIN_CONTEXT_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"pha\d+|"
+    r"(?!(?:anti|non)[-_\s]?vir(?:us|uses|idae|ales|inae|al)(?![a-z0-9]))"
+    r"(?<!anti[-_\s])(?<!non[-_\s])(?:[a-z]*vir(?:us|uses|idae|ales|inae|al))|"
+    r"(?:bacterio)?phages?|prophages?|"
+    r"(?:alpha|beta|gamma|delta)?cov|sars|mers|hiv|"
+    r"flavi|rdrp|rt_rtv|rvt_1|rve(?:_hiv(?:_1)?)?|"
+    r"polbc_viral|dna_pol_b_2|large_t_ag|ppv_e1(?:_[nc])?|nph_ii|"
+    r"cd22649|dexsmc(?:_cov)?|dexhc_flavi_ns3|"
+    r"nsp\d+|plpro|ps-ssrnav|rhv_like|corona_nucleoca|"
+    r"pfam00680|pf00680|pfam00665|pf00665|pfam00336|pf00336|"
+    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_VIRAL_HALLMARK_TOKEN_RE = re.compile(
+    r"(?:"
+    r"pfam00680|pf00680|cd01699|pfam00665|pf00665|pfam00336|pf00336|"
+    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705|"
+    r"cd22649|cd21688|cd21732|"
+    r"ps-ssrnav|corona_nucleoca|corona_s2|dicistroviridae_rdrp|rhv_like|flavi_e|"
+    r"(?<![a-z0-9])rdrp(?![a-z0-9])|rna_dep_rnapol|rna_dep_rnap|"
+    r"rna-dependent[-_\s]+rna[-_\s]+polymerase|"
+    r"rt_rtv|rvt_1|(?<![a-z0-9])rve(?:_hiv(?:_1)?)?(?![a-z0-9])|"
+    r"reverse[-_\s]+transcriptase|"
+    r"polbc_viral|dna_pol_b_2|large_t_ag|ppv_e1(?:_[nc])?|nph_ii|"
+    r"dexsmc(?:_cov)?|dexhc_flavi_ns3|"
+    r"(?<![a-z0-9])nsp\d+(?![a-z0-9])|(?<![a-z0-9])plpro(?![a-z0-9])|"
+    r"(?<![a-z0-9])viral[-_\s_]*(?:pol|rep|polymerase|replicase)(?![a-z0-9])|"
+    r"nucleocapsid|capsid|helicase|replicase|(?<!p[-_\s])glycoprotein|(?<![a-z0-9])spikes?(?![a-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_NON_VIRAL_PREFIX_RE = re.compile(
+    r"(?<![a-z0-9])non[-_\s]*vir(?:al|us|uses)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _has_viral_hallmark_tokens(domains: Sequence[str]) -> bool:
+    for dom in domains:
+        low = " ".join(dom.strip().lower().split())
+        if not low:
+            continue
+        tokens = {re.sub(r"\.\d+$", "", tok) for tok in re.split(r"[|,\s:]+", low) if tok}
+        if tokens & _HOUSEKEEPING_DOMAIN_ACCESSIONS:
+            continue
+        if _EXPLICIT_NON_VIRAL_PREFIX_RE.search(low):
+            continue
+        has_explicit_viral = bool(_EXPLICIT_VIRAL_DOMAIN_CONTEXT_RE.search(low))
+        if (
+            not has_explicit_viral
+            and not _HOUSEKEEPING_DOMAIN_EXCLUSION_RE.search(low)
+            and _HOUSEKEEPING_DOMAIN_TITLE_RE.search(low)
+        ):
+            continue
+        if not has_explicit_viral and _NON_VIRAL_CELLULAR_DOMAIN_RE.search(low):
+            continue
+        if _VIRAL_HALLMARK_TOKEN_RE.search(low):
+            return True
+    return False
+
+
 class ContigDecisionRecord(BaseModel):
     """Per-contig consensus taxonomy and artifact/quarantine decision record."""
 
@@ -404,7 +580,10 @@ class ContigDecisionRecord(BaseModel):
     final_rank: str
     final_kingdom_group: KingdomGroup
     ictv_binomial: str | None = None
+    subgenus: str | None = None
     vernacular_alias: str | None = None
+    top_reference_accession: str | None = None
+    top_reference_title: str | None = None
     taxid_resolution_status: TaxIDResolutionStatus = TaxIDResolutionStatus.ACTIVE
     confidence_tier: ConfidenceTier
     quarantine_status: QuarantineStatus = Field(
@@ -418,6 +597,10 @@ class ContigDecisionRecord(BaseModel):
     competing_taxa: list[CompetingTaxon] = Field(default_factory=list)
     decision_trace: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    mode: RunMode | None = None
+    specimen_class: SpecimenClass = SpecimenClass.UNSPECIFIED
+    is_curated_pathogen: bool = False
+    is_tier1_alert: bool = False
 
     @field_validator("final_taxid", mode="before")
     @classmethod
@@ -478,6 +661,15 @@ class ContigDecisionRecord(BaseModel):
             is_univec_vector_artifact=self.is_univec_vector_artifact,
             is_spikein_artifact=self.is_spikein_artifact,
             is_split_daughter=(self.split_parent_contig_id is not None),
+            is_tier1_alert=self.is_tier1_alert,
+            mode=self.mode,
+            specimen_class=self.specimen_class,
+            is_curated_pathogen=self.is_curated_pathogen,
+            has_viral_hallmark=(
+                self.final_kingdom_group == KingdomGroup.VIRUSES
+                and not self.is_conserved_housekeeping
+                and _has_viral_hallmark_tokens(self.cdd_domains)
+            ),
         )
 
 
@@ -494,6 +686,7 @@ class TaxonSummaryCall(BaseModel):
     rank: str
     kingdom_group: KingdomGroup
     ictv_binomial: str | None = None
+    subgenus: str | None = None
     confidence_tier: ConfidenceTier
     quarantine_status: QuarantineStatus = Field(
         default=QuarantineStatus.CLEAN,
@@ -509,9 +702,17 @@ class TaxonSummaryCall(BaseModel):
     total_reads_attributed: int = 0
     rpm_total_reads: float = 0.0
     tpm_nonhost_sum: float | None = None
-    estimated_genome_breadth_pct: float | None = None
+    max_contig_coverage_breadth_pct: float | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "max_contig_coverage_breadth_pct", "estimated_genome_breadth_pct"
+        ),
+    )
     n_distinct_orfs: int = 0
+    total_unique_domains: int = 0
     hallmark_domains: list[str] = Field(default_factory=list)
+    top_reference_accession: str | None = None
+    top_reference_title: str | None = None
     amr_genes: list[str] = Field(default_factory=list)
     clinical_context_flag: str | None = None
     wildlife_novelty_flag: str | None = None
@@ -522,11 +723,19 @@ class TaxonSummaryCall(BaseModel):
     is_spikein_artifact: bool = False
     is_split_daughter: bool = False
     is_tier1_alert: bool = False
+    is_curated_pathogen: bool = False
+    mode: RunMode | None = None
+    specimen_class: SpecimenClass = SpecimenClass.UNSPECIFIED
     eve_risk_flags: list[str] = Field(default_factory=list)
     qc_flags: list[str] = Field(default_factory=list)
     competing_taxa: list[CompetingTaxon] = Field(default_factory=list)
     decision_trace: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+    @property
+    def estimated_genome_breadth_pct(self) -> float | None:
+        """Backward-compatible read-only alias for max_contig_coverage_breadth_pct."""
+        return self.max_contig_coverage_breadth_pct
 
     @field_validator("taxid", mode="before")
     @classmethod
@@ -563,6 +772,14 @@ class TaxonSummaryCall(BaseModel):
             is_spikein_artifact=self.is_spikein_artifact,
             is_split_daughter=self.is_split_daughter,
             is_tier1_alert=self.is_tier1_alert,
+            mode=self.mode,
+            specimen_class=self.specimen_class,
+            is_curated_pathogen=self.is_curated_pathogen,
+            clinical_context_flag=self.clinical_context_flag,
+            has_viral_hallmark=(
+                self.kingdom_group == KingdomGroup.VIRUSES
+                and _has_viral_hallmark_tokens(self.hallmark_domains)
+            ),
         )
 
     @computed_field  # type: ignore[prop-decorator]
@@ -598,20 +815,24 @@ class TaxonSummaryCall(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def reported_as_pathogen(self) -> bool:
-        return (
-            self.quarantine_status == QuarantineStatus.CLEAN
-            and self.kingdom_group
-            not in {
-                KingdomGroup.HOST_METAZOA,
-                KingdomGroup.OTHER_EUK,
-                KingdomGroup.UNCLASSIFIED,
-            }
-            and self.confidence_tier
-            in {
-                ConfidenceTier.HIGH_CONFIDENCE,
-                ConfidenceTier.MODERATE_CONFIDENCE,
-            }
-        )
+        if self.quarantine_status != QuarantineStatus.CLEAN:
+            return False
+        if self.kingdom_group in {
+            KingdomGroup.HOST_METAZOA,
+            KingdomGroup.OTHER_EUK,
+            KingdomGroup.UNCLASSIFIED,
+        }:
+            return False
+        return self.call_tier in {
+            "CONFIRMED_PATHOGEN",
+            "PROBABLE_PATHOGEN",
+            "CONFIRMED_VIRAL_DETECTION",
+            "PROBABLE_VIRAL_CANDIDATE",
+            "DIVERGENT_VIRAL_CANDIDATE",
+            "CURATED_PATHOGEN",
+            "TRACE_ALERT_REVIEW",
+            "PROBABLE_UNASSEMBLED",
+        }
 
 
 class ProvenanceBundle(BaseModel):
@@ -627,6 +848,7 @@ class ProvenanceBundle(BaseModel):
     input_type: InputType
     specimen_class: SpecimenClass = SpecimenClass.UNSPECIFIED
     batch_incomplete: bool = False
+    skipped_optional_dbs: list[str] = Field(default_factory=list)
     container_digests: dict[str, str] = Field(default_factory=dict)
     tool_versions: dict[str, str] = Field(default_factory=dict)
     git_commit: str | None = None
@@ -647,6 +869,35 @@ class ProvenanceBundle(BaseModel):
     @property
     def override_applied(self) -> bool:
         return len(self.override_reasons) > 0
+
+
+class ContigDecisionsMode(StrEnum):
+    """Serialization mode for contig_decisions embedded in sample_report.json."""
+
+    NONE = "none"
+    FEATURED = "featured"
+    ALL = "all"
+
+
+class SampleReport(BaseModel):
+    """Canonical per-sample report JSON payload (M3a compacted contract)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    schema_version: str = "2.0"
+    sample_id: str
+    status: str
+    n_contigs: int = Field(default=0, ge=0)
+    contig_decisions_mode: ContigDecisionsMode = ContigDecisionsMode.FEATURED
+    contig_decisions_total: int = Field(default=0, ge=0)
+    contig_calls_parquet: str | None = None
+    calls: list[TaxonSummaryCall] = Field(default_factory=list)
+    quarantined_calls: list[TaxonSummaryCall] = Field(default_factory=list)
+    qc_status: QCStatus
+    sample_context: SampleContext | None = None
+    contig_decisions: list[ContigDecisionRecord] = Field(default_factory=list)
+    kingdom_summary: dict[str, int] = Field(default_factory=dict)
+    provenance: ProvenanceBundle
 
 
 class ShadowDeltaCategory(StrEnum):

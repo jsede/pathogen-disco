@@ -66,7 +66,7 @@ def _write_bat_host_spec(path: Path) -> Path:
     return write_yaml(
         path,
         {
-            "host_taxid": 9407,
+            "host_taxid": 9402,
             "assembly": "ASM32557v1",
             "accession": "GCF_000325575.1",
             "fcs_screened": False,
@@ -181,7 +181,7 @@ def test_t1_f3_02_pooled_wildlife_coi_and_parasite_signal(tmp_path: Path) -> Non
     pileup = write_pileup_tsv(
         tmp_path / "metacoxi_pileup.tsv",
         [
-            ["COI_9407", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
+            ["COI_9402", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
             ["COI_9408", 38.0, 658, 0.42, 82.0, 540, 170, 170, 0.42, 36.0, 5.0],
             ["COI_9406", 34.0, 658, 0.42, 80.0, 520, 150, 150, 0.42, 32.0, 5.0],
             ["COI_IXODES", 12.0, 658, 0.39, 60.0, 400, 44, 43, 0.40, 11.0, 3.0],
@@ -191,13 +191,13 @@ def test_t1_f3_02_pooled_wildlife_coi_and_parasite_signal(tmp_path: Path) -> Non
         tmp_path / "meta.tsv",
         [
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Class": "Mammalia",
                 "Order": "Chiroptera",
                 "Family": "Pteropodidae",
                 "Genus": "Pteropus",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
             {
@@ -479,9 +479,9 @@ def test_t2_f3_02_metacoxi_empty_and_noise_filter_boundary(tmp_path: Path) -> No
         tmp_path / "meta.tsv",
         [
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
             {
@@ -521,7 +521,7 @@ def test_t2_f3_02_metacoxi_empty_and_noise_filter_boundary(tmp_path: Path) -> No
     boundary_pileup = write_pileup_tsv(
         tmp_path / "boundary_pileup.tsv",
         [
-            ["COI_9407", 2.0, 658, 0.42, 25.0, 150, 5, 6, 0.42, 2.0, 0.5],
+            ["COI_9402", 2.0, 658, 0.42, 25.0, 150, 5, 6, 0.42, 2.0, 0.5],
             ["COI_MUS", 2.0, 658, 0.42, 6.0, 52, 1, 0, 0.42, 2.0, 0.5],
         ],
     )

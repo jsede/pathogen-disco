@@ -20,6 +20,7 @@ from pathogen_disco.schemas import (
     METACOXI_METADATA_REQUIRED_COLS,
     ORF_MAP_COLS,
     TAXID_RESOLUTION_FLAG_ALIASES,
+    UNIVEC_COLS,
     BatchManifestRow,
     ConfidenceTier,
     ContigDecisionRecord,
@@ -93,7 +94,7 @@ def test_sample_context_and_aliases() -> None:
             "batch_id": "B1",
             "mode": RunMode.WILDLIFE,
             "input_type": InputType.RNA,
-            "declared_host_taxid": 9407,
+            "declared_host_taxid": 9402,
             "declared_sex": "unknown",
             "sex_system": "none",
             "raw_read_pairs": 500,
@@ -179,8 +180,8 @@ def test_gadi_manifest_defaults_and_host_validator(tmp_path: Path) -> None:
 
     nr = manifest.databases["diamond_nr"]
     assert nr.approx_size_gb == pytest.approx(180.0)
-    assert nr.recommended_jobfs_gb == pytest.approx(300.0)
-    assert nr.stage_to_jobfs_policy == "always"
+    assert nr.recommended_jobfs_gb == pytest.approx(20.0)
+    assert nr.stage_to_jobfs_policy == "direct_gdata"
 
     cdd = manifest.databases["cdd_rpsblast"]
     assert cdd.approx_size_gb == pytest.approx(3.6)
@@ -552,6 +553,15 @@ def test_reports_all_18_aliases_and_call_tier_permutations() -> None:
             evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
             total_reads_attributed=3,
         ).call_tier
+        == "LOW_CONFIDENCE_READ_CANDIDATE"
+    )
+    assert (
+        make_call(
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+            total_reads_attributed=3,
+            is_tier1_alert=True,
+        ).call_tier
         == "TRACE_ALERT_REVIEW"
     )
     assert (
@@ -859,3 +869,240 @@ def test_regression_m1_iter4_blank_lines(tmp_path: Path) -> None:
     assert read_abundance(all_blank).height == 0
     assert read_blast_hits(all_blank).height == 0
     assert read_univec_hits(all_blank).height == 0
+
+
+def test_m1a_manifest_optional_db_null_and_taxid_9402(tmp_path: Path) -> None:
+    """M1a: Pteropus_alecto taxid=9402, diamond_nr direct_gdata, and null/empty optional DBs."""
+    from pathogen_disco.schemas import DatabaseManifest
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for manifest_name in ("db_manifest.yaml", "mini_manifest.yaml"):
+        manifest_path = repo_root / manifest_name
+        loaded, _ = load_manifest(manifest_path=manifest_path)
+        assert loaded.hosts["Pteropus_alecto"].host_taxid == 9402
+        assert loaded.databases["diamond_nr"].stage_to_jobfs_policy == "direct_gdata"
+        assert loaded.databases["diamond_nr"].recommended_jobfs_gb == pytest.approx(20.0)
+
+    default_m = default_gadi_manifest()
+    assert default_m.hosts["Pteropus_alecto"].host_taxid == 9402
+
+    # Null / empty-location optional DBs are dropped cleanly in DatabaseManifest and ManifestOverride
+    bom_manifest = tmp_path / "bom_manifest.yaml"
+    bom_manifest.write_bytes(
+        b"\xef\xbb\xbf"
+        + yaml.safe_dump(
+            {
+                "manifest_id": "bom_test",
+                "created_utc": "2026-11-28T00:00:00Z",
+                "taxonomy": {"ncbi_taxdump": {"path": "/tmp/taxdump"}},
+                "databases": {
+                    "blast_core_nt": {"db_prefix": "/tmp/core_nt"},
+                    "amrfinder": None,
+                    "univec": {"fasta_prefix": "  "},
+                    "dfam_repeats": {"dfam_host_repeats_fasta": None, "version": "1.0"},
+                    "phix174_ercc92": {"bowtie2_prefix": ""},
+                    "kraken2_silva": None,
+                },
+            }
+        ).encode("utf-8")
+    )
+    loaded_bom, _ = load_manifest(manifest_path=bom_manifest)
+    for opt_k in ("amrfinder", "univec", "dfam_repeats", "phix174_ercc92", "kraken2_silva"):
+        assert opt_k not in loaded_bom.databases
+
+    # Override setting an optional DB to None pops it without ValidationError
+    cleared = apply_manifest_override(
+        loaded_bom.model_copy(
+            update={
+                "databases": {
+                    **loaded_bom.databases,
+                    "amrfinder": DatabaseEntry(path="/tmp/amr"),
+                }
+            }
+        ),
+        ManifestOverride(override_reason="Disable amrfinder", databases={"amrfinder": None}),
+    )
+    assert "amrfinder" not in cleared.databases
+
+    # Non-optional DB with null/empty location still fails validation, as does DatabaseEntry(version="1.0")
+    with pytest.raises(ValidationError):
+        DatabaseManifest.model_validate(
+            {
+                "manifest_id": "bad_req",
+                "created_utc": "2026-11-28T00:00:00Z",
+                "taxonomy": {"ncbi_taxdump": {"path": "/tmp/taxdump"}},
+                "databases": {"blast_core_nt": None},
+            }
+        )
+
+
+def test_m1a_tsv_resilience_latin1_quotes_tab_repair_metacoxi_and_unassembled(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """M1a: utf8-lossy, quote_char=None, stitle tab-rejoin, nullable MetaCOXI, and unassembled M1b schema."""
+    import logging
+
+    # 1. BLASTn with Latin-1 bytes, unmatched quotes, UTF-8 BOM, and embedded \t in stitle
+    blast_resilient = tmp_path / "blast_resilient.tsv"
+    blast_resilient.write_bytes(
+        b"\xef\xbb\xbf"
+        + b'c1\t1000\tNC_1\tVirus "quoted\ttabbed_desc \xe9\t98.5\t800\t1\t800\t10\t809\t1e-100\t1200.0\t11072\tViruses\n'
+    )
+    with caplog.at_level(logging.WARNING, logger="pathogen_disco.schemas.evidence"):
+        bdf = read_blast_hits(blast_resilient)
+    assert bdf.height == 1
+    assert bdf["stitle"][0] == 'Virus "quoted tabbed_desc \ufffd'
+    assert bdf["qcov"][0] == pytest.approx(0.8)
+    assert any("repaired_rows=1" in rec.message for rec in caplog.records)
+
+    # 2. DIAMOND with embedded \t in stitle (14 cols) repairs, whereas 14-col BLASTn-as-DIAMOND fails with '13'
+    dmnd_tab = tmp_path / "dmnd_tab.tsv"
+    dmnd_tab.write_bytes(
+        b"c1_1\t200\tYP_1\thypothetical\tprotein \xf1\t72.0\t150\t1\t150\t10\t159\t1e-40\t250.0\t11072\n"
+    )
+    ddf = read_diamond_hits(dmnd_tab)
+    assert ddf.height == 1
+    assert ddf["stitle"][0] == "hypothetical protein \ufffd"
+
+    blast14_as_dmnd = tmp_path / "blast14_as_dmnd.tsv"
+    blast14_as_dmnd.write_text(
+        "k141_1_1\t150\tWP_1\tprotein\t95.0\t140\t1\t140\t1\t140\t1e-40\t250.0\t573\tBacteria\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="expected 13 columns, got 14"):
+        read_diamond_hits(blast14_as_dmnd)
+
+    # 3. CDD and UniVec with unmatched quotes & Latin-1 & stitle tab
+    cdd_resilient = tmp_path / "cdd_resilient.tsv"
+    cdd_resilient.write_bytes(
+        b'o1\t5\t100\tpfam00680\tRdRp "unmatched\tdomain \xe9\t1e-20\t110.0\t45.0\n'
+    )
+    cdf = read_cdd_hits(cdd_resilient)
+    assert cdf.height == 1
+    assert cdf["stitle"][0] == 'RdRp "unmatched domain \ufffd'
+
+    univec_resilient = tmp_path / "univec_resilient.tsv"
+    univec_resilient.write_bytes(
+        b'c1\t500\tgnl|uv|U1\tVector "unmatched \xe9\t99.0\t100\t1\t100\t1\t100\t1e-40\t180.0\n'
+    )
+    assert read_univec_hits(univec_resilient).height == 1
+
+    # 4. MetaCOXI metadata with null Species_Taxid / Sequence_Length / GeneticCode, Latin-1, and 37 ragged cols
+    meta_ragged = tmp_path / "meta_ragged.tsv"
+    hdr = "\t".join([*METACOXI_METADATA_REQUIRED_COLS, "country_address", "Provenance_DB"])
+    row_null_tid = (
+        "ACC_1\t\tMetazoa\t33208\tChordata\t7711\tMammalia\t40674\tPrimates\t9443\t"
+        "Hominidae\t9604\tHomo\t9605\tHomo sapiens\t\t\tHomo sapiens\tCaf\xe9\tMetaCOXI"
+    )
+    row_ragged_37 = (
+        "ACC_2\t658\tMetazoa\t33208\tChordata\t7711\tMammalia\t40674\tChiroptera\t9397\t"
+        "Pteropodidae\t9400\tPteropus\t9401\tPteropus alecto\t9402\t2\tPteropus alecto\tAddr\tMetaCOXI"
+        + ("\textra" * 17)
+    )
+    meta_ragged.write_bytes(
+        hdr.encode("utf-8")
+        + b"\n"
+        + row_null_tid.encode("latin-1")
+        + b"\n"
+        + row_ragged_37.encode("utf-8")
+        + b"\n"
+    )
+    mdf = read_metacoxi_metadata(meta_ragged)
+    assert mdf.height == 2
+    assert mdf["Species_Taxid"].to_list() == [None, 9402]
+    assert mdf["Sequence_Length"].to_list() == [None, 658]
+    assert mdf["MitochondrialGeneticCode"].to_list() == [None, 2]
+
+    # 5. Unassembled evidence: new M1b columns + is_tier1_alert boolean parsing + verified_fraction bounds
+    unasm_m1b = tmp_path / "unasm_m1b.tsv"
+    unasm_m1b.write_text(
+        "sample_id\ttaxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\t"
+        "read_dispersion_kmer_bins\tverified_by_alignment\tbest_hit_taxid\tbest_pident\t"
+        "rpm_total_reads\treads_sampled_for_verify\treads_aligned\treads_taxon_confirmed\t"
+        "verified_fraction\tbest_hit_evalue\tis_tier1_alert\n"
+        "S1\t11072\tJapanese encephalitis virus\t10\t900\t5\ttrue\t11072\t99.0\t4.5\t10\t8\t7\t0.7\t1e-30\tFalse\n",
+        encoding="utf-8",
+    )
+    udf = read_unassembled_evidence(unasm_m1b)
+    assert udf["reads_sampled_for_verify"][0] == 10
+    assert udf["verified_fraction"][0] == pytest.approx(0.7)
+    assert udf["is_tier1_alert"][0] is False
+
+    bad_frac = tmp_path / "unasm_bad_frac.tsv"
+    bad_frac.write_text(
+        "sample_id\ttaxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\t"
+        "read_dispersion_kmer_bins\tverified_by_alignment\tbest_hit_taxid\tbest_pident\t"
+        "rpm_total_reads\treads_sampled_for_verify\treads_aligned\treads_taxon_confirmed\t"
+        "verified_fraction\n"
+        "S1\t11072\tVirus\t10\t900\t5\ttrue\t11072\t99.0\t4.5\t10\t8\t7\t1.5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="verified_fraction"):
+        read_unassembled_evidence(bad_frac)
+
+
+def test_m1a_univec_line1_embedded_tab_repair_and_invalid_rejection(tmp_path: Path) -> None:
+    """M1a r2: headerless UniVec repairs embedded tab in stitle on line 1 across 12/13/14 widths and rejects invalid rows."""
+    # 1. Challenger exact reproduction: 12-col UniVec with embedded \t in stitle on line 1 (13 tokens)
+    uv12_line1 = tmp_path / "uv12_line1.tsv"
+    uv12_line1.write_text(
+        "contig_1\t500\tUV_1\tVector\tpUC19\t99.0\t100\t1\t100\t1\t100\t1e-30\t180.0\n"
+        "contig_2\t500\tUV_2\tVector pBR322\t98.5\t100\t1\t100\t1\t100\t1e-25\t170.0\n",
+        encoding="utf-8",
+    )
+    df12 = read_univec_hits(uv12_line1)
+    assert df12.height == 2
+    assert df12.columns == UNIVEC_COLS
+    assert df12["stitle"].to_list() == ["Vector pUC19", "Vector pBR322"]
+    assert df12["pident"][0] == pytest.approx(99.0)
+
+    # 2. 13-col UniVec with embedded \t in stitle on line 1 (14 tokens)
+    uv13_line1 = tmp_path / "uv13_line1.tsv"
+    uv13_line1.write_text(
+        "contig_1\t500\tUV_1\tVector\tpUC19\t99.0\t100\t1\t100\t1\t100\t1e-30\t180.0\t32630\n",
+        encoding="utf-8",
+    )
+    df13 = read_univec_hits(uv13_line1)
+    assert df13.height == 1
+    assert df13.columns == DIAMOND_OUTFMT6_COLS
+    assert df13["stitle"][0] == "Vector pUC19"
+    assert df13["staxids"][0] == "32630"
+
+    # 3. 14-col UniVec with embedded \t in stitle on line 1 (15 tokens)
+    uv14_line1 = tmp_path / "uv14_line1.tsv"
+    uv14_line1.write_text(
+        "contig_1\t500\tUV_1\tVector\tpUC19\t99.0\t100\t1\t100\t1\t100\t1e-30\t180.0\t32630\tother sequences\n"
+        "contig_2\t500\tUV_2\tVector pBR322\t98.5\t100\t1\t100\t1\t100\t1e-25\t170.0\t32630\tother sequences\n",
+        encoding="utf-8",
+    )
+    df14 = read_univec_hits(uv14_line1)
+    assert df14.height == 2
+    assert df14.columns == BLAST_OUTFMT6_COLS
+    assert df14["stitle"].to_list() == ["Vector pUC19", "Vector pBR322"]
+    assert df14["sskingdoms"].to_list() == ["other sequences", "other sequences"]
+
+    # 4. Invalid 15-token row (extra trailing column / unrepairable numeric alignment) fails loudly
+    uv15_invalid_trailing = tmp_path / "uv15_invalid_trailing.tsv"
+    uv15_invalid_trailing.write_text(
+        "contig_1\t500\tUV_1\tVector\t99.0\t100\t1\t100\t1\t100\t1e-30\t180.0\t32630\tother\tEXTRA\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="expected 12, 13, 14 columns, got 15"):
+        read_univec_hits(uv15_invalid_trailing)
+
+    uv15_invalid_num = tmp_path / "uv15_invalid_num.tsv"
+    uv15_invalid_num.write_text(
+        "contig_1\t500\tUV_1\tVector\tpUC19\tNOT_NUM\t100\t1\t100\t1\t100\t1e-30\t180.0\t32630\tother\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match="expected 12, 13, 14 columns, got 15"):
+        read_univec_hits(uv15_invalid_num)
+
+    # 5. Valid-width 12-col UniVec with non-numeric pident on line 1 still reports Numeric coercion failure
+    uv12_bad_num = tmp_path / "uv12_bad_num.tsv"
+    uv12_bad_num.write_text(
+        "contig_1\t500\tUV_1\tVector\tNOT_NUM\t100\t1\t100\t1\t100\t1e-30\t180.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SchemaValidationError, match=r"Numeric coercion failure.*pident"):
+        read_univec_hits(uv12_bad_num)

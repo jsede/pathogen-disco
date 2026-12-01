@@ -44,42 +44,42 @@ process HOST_DEPLETE {
     def host_spec = resolved_entry ? resolved_entry.value : null
     def host_prefix = host_spec?.hostile_masked_bowtie2_prefix ?: ''
     def input_mode = meta.input_type ?: 'rna'
+    def bbmap_xmx_mb = Math.max(2048, ((task.memory?.toMega() ?: 4096) * 0.70) as int)
     """
     set -euo pipefail
-    if [ -n "${host_prefix}" ] && [ -e "${host_prefix}.1.bt2" ]; then
-        bowtie2 \\
-            -p ${task.cpus} \\
-            --very-sensitive-local \\
-            -x "${host_prefix}" \\
-            -1 "${r1}" \\
-            -2 "${r2}" \\
-            -S host_raw.sam 2> host_bt2.log
-
-        samtools view -@ ${task.cpus} -bS host_raw.sam > host_raw.bam
-        samtools collate -@ ${task.cpus} -o host_collated.bam host_raw.bam collate_tmp
-
-        filter_host_bam.py \\
-            --in-bam host_collated.bam \\
-            --mode "${input_mode}" \\
-            --out-host-bam host_aligned.bam \\
-            --out-nonhost-bam nonhost_raw.bam \\
-            --threads ${task.cpus}
-
-        samtools sort -@ ${task.cpus} -o host_sorted.bam host_aligned.bam
-        pileup.sh in=host_sorted.bam out="${meta.id}_host.pileup.tsv" overwrite=true
-
-        samtools collate -@ ${task.cpus} -u -O nonhost_raw.bam nonhost_col_tmp | \\
-            samtools fastq -@ ${task.cpus} -F 256 \\
-                -1 "${meta.id}_hostdep_R1.fastq.gz" \\
-                -2 "${meta.id}_hostdep_R2.fastq.gz" \\
-                -0 /dev/null -s /dev/null -n
-    else
-        cp -L "${r1}" "${meta.id}_hostdep_R1.fastq.gz"
-        cp -L "${r2}" "${meta.id}_hostdep_R2.fastq.gz"
-        printf "#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n" > "${meta.id}_host.pileup.tsv"
+    if [ -z "${host_prefix}" ] || { [ ! -s "${host_prefix}.1.bt2" ] && [ ! -s "${host_prefix}.1.bt2l" ]; }; then
+        echo "ERROR: Missing or empty Bowtie2 index (.1.bt2/.1.bt2l) for host '${meta.declared_host_name ?: params.host}' (prefix='${host_prefix}')" >&2
+        exit 1
     fi
 
-    NH_LINES=\$(pigz -dc "${meta.id}_hostdep_R1.fastq.gz" | wc -l || echo 0)
+    bowtie2 \\
+        -p ${task.cpus} \\
+        --very-sensitive-local \\
+        -x "${host_prefix}" \\
+        -1 "${r1}" \\
+        -2 "${r2}" \\
+        -S host_raw.sam 2> host_bt2.log
+
+    samtools view -@ ${task.cpus} -bS host_raw.sam > host_raw.bam
+    samtools collate -@ ${task.cpus} -o host_collated.bam host_raw.bam collate_tmp
+
+    filter_host_bam.py \\
+        --in-bam host_collated.bam \\
+        --mode "${input_mode}" \\
+        --out-host-bam host_aligned.bam \\
+        --out-nonhost-bam nonhost_raw.bam \\
+        --threads ${task.cpus}
+
+    samtools sort -@ ${task.cpus} -o host_sorted.bam host_aligned.bam
+    pileup.sh -Xmx${bbmap_xmx_mb}m in=host_sorted.bam out="${meta.id}_host.pileup.tsv" overwrite=true
+
+    samtools collate -@ ${task.cpus} -u -O nonhost_raw.bam nonhost_col_tmp | \\
+        samtools fastq -@ ${task.cpus} -F 256 \\
+            -1 "${meta.id}_hostdep_R1.fastq.gz" \\
+            -2 "${meta.id}_hostdep_R2.fastq.gz" \\
+            -0 /dev/null -s /dev/null -n
+
+    NH_LINES=\$(pigz -dc "${meta.id}_hostdep_R1.fastq.gz" | wc -l)
     NH_PAIRS=\$(( NH_LINES / 4 ))
     printf '{"nonhost_read_pairs": %s}\\n' "\${NH_PAIRS}" > "${meta.id}_nonhost_counts.json"
     """

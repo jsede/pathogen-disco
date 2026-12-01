@@ -70,9 +70,9 @@ def evaluate_sex_check(
     norm_declared_sex = normalize_declared_sex(declared_sex)
     pileup_df = read_metacoxi_coverage(host_pileup)
 
-    sex_system = host_spec.sex_system or ""
-    chr_x = host_spec.chrX or ""
-    chr_y = host_spec.chrY or ""
+    sex_system = host_spec.sex_system
+    chr_x = host_spec.chrX
+    chr_y = host_spec.chrY
 
     unsupported = (
         not host_spec.sex_check_supported

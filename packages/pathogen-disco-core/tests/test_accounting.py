@@ -342,3 +342,16 @@ def test_nan_inf_rejection_and_stage_completed_with_nonzero_exit(tmp_path: Path)
         (out_dir / "su_accounting_report.json").read_text(encoding="utf-8"),
         parse_constant=_reject_nonfinite,
     )
+
+
+def test_accounting_handles_large_trace_cells_over_131kb_and_bom(tmp_path: Path) -> None:
+    """M1a: _read_trace_rows & run_accounting tolerate >131KB cells and UTF-8 BOM."""
+    huge_name = f"ALIGN_NT ({'S' * 160_000})"
+    trace = tmp_path / "huge_bom_trace.txt"
+    trace.write_bytes(
+        b"\xef\xbb\xbf"
+        + f"task_id\tnative_id\tname\tstatus\texit\n1\t901.gadi-pbs\t{huge_name}\tCOMPLETED\t0\n".encode()
+    )
+    summary = run_accounting(trace_path=trace, out_dir=tmp_path / "acct_huge")
+    assert summary["total_tasks"] == 1
+    assert summary["completed_tasks"] == 1

@@ -183,29 +183,30 @@ def test_t2_fa1_05_wildlife_mode_skips_hprc_depletion_tasks(tmp_path: Path) -> N
 
 
 def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
-    """T2-FA2-01: Gadi queue routing routes <=190.GB to normal and >190.GB to hugemem."""
+    """T2-FA2-01: Gadi queue routing routes <=250.GB to normalbw and >250.GB to hugemem."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     params = cfg.get("params", {})
     thresh_gb = parse_nf_memory_gb(params.get("gadi_highmem_thresh"))
-    assert thresh_gb is not None and abs(thresh_gb - 190.0) < 1e-3, (
-        f"Expected gadi_highmem_thresh == 190.GB, got {params.get('gadi_highmem_thresh')!r}"
+    assert thresh_gb is not None and abs(thresh_gb - 250.0) < 1e-3, (
+        f"Expected gadi_highmem_thresh == 250.GB, got {params.get('gadi_highmem_thresh')!r}"
     )
+    assert params.get("gadi_queue_standard") == "normalbw"
 
     process_cfg = cfg.get("process", {})
     diamond_mem_raw = (process_cfg.get("withLabel:process_diamond_chunk") or {}).get("memory")
     diamond_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=1)
-    assert diamond_mem is not None and diamond_mem <= 190.0, (
-        f"Expected process_diamond_chunk attempt-1 memory <= 190.GB, got {diamond_mem} from {diamond_mem_raw!r}"
+    assert diamond_mem is not None and abs(diamond_mem - 192.0) < 1e-3 and diamond_mem <= 250.0, (
+        f"Expected process_diamond_chunk attempt-1 memory == 192.GB (<= 250.GB), got {diamond_mem} from {diamond_mem_raw!r}"
     )
-    diamond_retry_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=3)
-    assert diamond_retry_mem is not None and diamond_retry_mem > 190.0, (
-        f"Expected process_diamond_chunk retry scaling to cross 190.GB, got {diamond_retry_mem}"
+    diamond_retry_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=2)
+    assert diamond_retry_mem is not None and diamond_retry_mem > 250.0, (
+        f"Expected process_diamond_chunk retry scaling to cross 250.GB, got {diamond_retry_mem}"
     )
 
     queue_expr = str(process_cfg.get("queue") or "")
-    assert "gadi_highmem_thresh" in queue_expr or "190" in queue_expr
+    assert "gadi_highmem_thresh" in queue_expr or "250" in queue_expr
     assert "gadi_queue_highmem" in queue_expr or "hugemem" in queue_expr
-    assert "gadi_queue_standard" in queue_expr or "normal" in queue_expr
+    assert "gadi_queue_standard" in queue_expr or "normalbw" in queue_expr
 
 
 def test_t2_fa2_02_gadi_stage_core_nt_to_jobfs_toggle(tmp_path: Path) -> None:
@@ -404,6 +405,79 @@ def test_t2_fa2_05_gadi_singularity_binds_cover_all_storage_roots(tmp_path: Path
     combined = f"{run_opts}\n{gadi_text}"
     for root in ("/scratch/on47", "/g/data/on47", "/g/data/xb25", "/scratch/bk56", "/g/data/bk56", "PBS_JOBFS"):
         assert root in combined, f"Singularity bind configuration missing '{root}'"
+    assert "PBS_JOBFS" in str(cfg.get("singularity", {}).get("envWhitelist") or "")
+
+
+def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Path) -> None:
+    """T2-FA2-06: Runtime Gadi clusterOptions emits one comma-joined -l ncpus=...,mem=...MB,jobfs=...,storage=... without -P."""
+    rt_dir = tmp_path / "cluster_opts_probe"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    probe_nf = rt_dir / "probe_cluster_opts.nf"
+    probe_nf.write_text(
+        (
+            "nextflow.enable.dsl = 2\n"
+            "process P_DIAMOND {\n"
+            "    label 'process_diamond_chunk'\n"
+            "    exec:\n"
+            "    println 'CLUSTER_OPTS=' + task.clusterOptions\n"
+            "    println 'QUEUE_VAL=' + task.queue\n"
+            "}\n"
+            "workflow {\n"
+            "    P_DIAMOND()\n"
+            "}\n"
+        ),
+        encoding="utf-8",
+    )
+    local_override = rt_dir / "local.config"
+    local_override.write_text(
+        (
+            "process.executor = 'local'\n"
+            "executor.cpus = 48\n"
+            "executor.memory = 256.GB\n"
+            "process.beforeScript = ''\n"
+            "process.scratch = null\n"
+            "process.resourceLimits = [ cpus: 48, memory: 256.GB, time: 48.h ]\n"
+            "singularity.enabled = false\n"
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "-w",
+            str(rt_dir / "work"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert proc.returncode == 0, f"clusterOptions probe failed:\n{proc.stdout}\n{proc.stderr}"
+    match = re.search(r"CLUSTER_OPTS=(.+)", proc.stdout)
+    assert match is not None, f"Missing CLUSTER_OPTS in output:\n{proc.stdout}"
+    opts = match.group(1).strip()
+    assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 1, f"Expected single -l in clusterOptions: {opts!r}"
+    assert "-P" not in opts, f"Unexpected -P in clusterOptions: {opts!r}"
+    assert re.match(
+        r"^-l\s+ncpus=28,mem=196608MB,jobfs=20GB,storage=scratch/on47\+gdata/on47\+gdata/xb25\+scratch/bk56\+gdata/bk56$",
+        opts,
+    ), f"Unexpected clusterOptions format: {opts!r}"
+    q_match = re.search(r"QUEUE_VAL=(.+)", proc.stdout)
+    assert q_match is not None and q_match.group(1).strip() == "normalbw", (
+        f"Expected 192.GB DIAMOND attempt 1 to route to normalbw, got {q_match.group(1) if q_match else None!r}"
+    )
 
 
 # ======================================================================
@@ -494,14 +568,16 @@ def test_t2_fa3_03_preflight_fails_when_jobfs_budget_below_300gb(tmp_path: Path)
     (mock_site / "diamond" / "clustered_nr.dmnd").write_bytes(b"DMND")
     (mock_site / "kraken2" / "pluspf_20240319").mkdir(parents=True)
     (mock_site / "kraken2" / "pluspf_20240319" / "hash.k2d").write_bytes(b"K2")
+    (mock_site / "kraken2" / "HPRC_db").mkdir(parents=True)
+    (mock_site / "kraken2" / "HPRC_db" / "hash.k2d").write_bytes(b"K2HPRC")
     (mock_site / "bowtie2" / "metacoxi").mkdir(parents=True)
     (mock_site / "bowtie2" / "metacoxi" / "MetaCOXI.1.bt2").write_bytes(b"BT2")
     (mock_site / "bowtie2" / "metacoxi" / "MetaCOXI_Taxonomy_Metadata.tsv").write_text(
         "Accession\tSpecies_Taxid\nA\t9606\n", encoding="utf-8"
     )
-    host_dir = mock_site / "bowtie2" / "hosts_masked" / "Homo_sapiens"
+    host_dir = mock_backup / "bowtie2" / "Homo_sapiens"
     host_dir.mkdir(parents=True)
-    (host_dir / "Homo_sapiens_masked.1.bt2").write_bytes(b"BT2")
+    (host_dir / "Homo_sapiens.1.bt2").write_bytes(b"BT2")
 
     taxdump_dir = build_minimal_taxdump(mock_backup / "taxdump")
     cdd_dir = mock_backup / "blast"
@@ -514,8 +590,14 @@ def test_t2_fa3_03_preflight_fails_when_jobfs_budget_below_300gb(tmp_path: Path)
             {
                 "override_reason": "Mock backup paths for JOBFS budget boundary test",
                 "taxonomy": {"ncbi_taxdump": {"path": str(taxdump_dir)}},
+                "hosts": {
+                    "Homo_sapiens": {
+                        "hostile_masked_bowtie2_prefix": str(host_dir / "Homo_sapiens")
+                    }
+                },
                 "databases": {
-                    "cdd_rpsblast": {"path": str(cdd_dir), "db_prefix": str(cdd_dir / "cdd")}
+                    "cdd_rpsblast": {"path": str(cdd_dir), "db_prefix": str(cdd_dir / "cdd")},
+                    "diamond_nr": {"stage_to_jobfs_policy": "always", "recommended_jobfs_gb": 300.0},
                 },
             }
         ),

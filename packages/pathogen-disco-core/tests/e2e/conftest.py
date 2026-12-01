@@ -353,11 +353,13 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (11050, 2559587, "family"),
         (11051, 11050, "genus"),
         (11072, 11051, "species"),
-        (11157, 2559587, "family"),
-        (3052225, 11157, "genus"),
+        (11158, 2559587, "family"),
+        (11157, 11158, "no rank"),
+        (3052225, 11158, "genus"),
         (928303, 3052225, "species"),
-        (178822, 2559587, "family"),
-        (186762, 178822, "species"),
+        (178830, 2559587, "family"),
+        (178822, 178830, "no rank"),
+        (186762, 178830, "species"),
         (2732007, 10239, "realm"),
         (10508, 2732007, "family"),
         (10509, 10508, "genus"),
@@ -365,7 +367,8 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (10357, 2732007, "family"),
         (10359, 10357, "species"),
         (10847, 10239, "species"),
-        (11320, 2559587, "species"),
+        (11308, 2559587, "family"),
+        (11320, 11308, "species"),
         (131567, 1, "cellular root"),
         (2, 131567, "domain"),
         (1224, 2, "phylum"),
@@ -399,13 +402,14 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (5207, 4751, "species"),
         (746128, 4751, "species"),
         (5794, 2759, "phylum"),
-        (5833, 5794, "species"),
+        (5820, 5794, "genus"),
+        (5833, 5820, "species"),
         (5811, 5794, "species"),
         (5865, 5794, "species"),
         (33208, 2759, "kingdom"),
         (40674, 33208, "class"),
         (9606, 40674, "species"),
-        (9407, 40674, "species"),
+        (9402, 40674, "species"),
         (59463, 40674, "species"),
         (9823, 40674, "species"),
         (8782, 33208, "class"),
@@ -425,10 +429,12 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (11050, "Flaviviridae", "scientific name"),
         (11051, "Orthoflavivirus", "scientific name"),
         (11072, "Japanese encephalitis virus", "scientific name"),
-        (11157, "Paramyxoviridae", "scientific name"),
+        (11158, "Paramyxoviridae", "scientific name"),
+        (11157, "Paramyxoviridae legacy", "scientific name"),
         (3052225, "Henipavirus", "scientific name"),
         (928303, "Hendra henipavirus", "scientific name"),
-        (178822, "Bornaviridae", "scientific name"),
+        (178830, "Bornaviridae", "scientific name"),
+        (178822, "Bornaviridae legacy", "scientific name"),
         (186762, "Borna disease virus 1", "scientific name"),
         (2732007, "Varidnaviria", "scientific name"),
         (10508, "Adenoviridae", "scientific name"),
@@ -437,6 +443,7 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (10357, "Orthoherpesviridae", "scientific name"),
         (10359, "Human betaherpesvirus 5", "scientific name"),
         (10847, "Enterobacteria phage phiX174", "scientific name"),
+        (11308, "Orthomyxoviridae", "scientific name"),
         (11320, "Influenza A virus", "scientific name"),
         (131567, "cellular organisms", "scientific name"),
         (2, "Bacteria", "scientific name"),
@@ -477,7 +484,7 @@ def write_default_clinical_taxdump(out_dir: Path) -> Path:
         (33208, "Metazoa", "scientific name"),
         (40674, "Mammalia", "scientific name"),
         (9606, "Homo sapiens", "scientific name"),
-        (9407, "Pteropus alecto", "scientific name"),
+        (9402, "Pteropus alecto", "scientific name"),
         (59463, "Myotis lucifugus", "scientific name"),
         (9823, "Sus scrofa", "scientific name"),
         (8782, "Aves", "scientific name"),
@@ -709,7 +716,7 @@ def write_manifest_yaml(
             "sex_check_supported": True,
         },
         "Pteropus_alecto": {
-            "host_taxid": 9407,
+            "host_taxid": 9402,
             "assembly": "ASM32557v1",
             "accession": "GCF_000325575.1",
             "fcs_screened": False,
@@ -1297,7 +1304,7 @@ def make_taxon_summary_call(
     total_reads_attributed: int = 250,
     rpm_total_reads: float = 250.0,
     tpm_nonhost_sum: float = 120.0,
-    estimated_genome_breadth_pct: float = 4.5,
+    max_contig_coverage_breadth_pct: float = 4.5,
     n_distinct_orfs: int = 2,
     hallmark_domains: Sequence[str] = (),
     amr_genes: Sequence[str] = (),
@@ -1332,7 +1339,7 @@ def make_taxon_summary_call(
         "total_reads_attributed": total_reads_attributed,
         "rpm_total_reads": rpm_total_reads,
         "tpm_nonhost_sum": tpm_nonhost_sum,
-        "estimated_genome_breadth_pct": estimated_genome_breadth_pct,
+        "max_contig_coverage_breadth_pct": max_contig_coverage_breadth_pct,
         "n_distinct_orfs": n_distinct_orfs,
         "hallmark_domains": list(hallmark_domains),
         "amr_genes": list(amr_genes),
@@ -1644,6 +1651,7 @@ def validate_report_html(
     html_path: Path,
     *,
     expect_invalidity_banner: bool | None = None,
+    expect_wildlife_advisory: bool | None = None,
     expect_audit_drawer: bool = True,
 ) -> str:
     """Validate `sample_report.html` structure, Arial typography, and minimalist light-mode CSS."""
@@ -1726,5 +1734,13 @@ def validate_report_html(
         assert banner_present, "Expected Negative-Result Invalidity Banner in HTML"
     elif expect_invalidity_banner is False:
         assert not banner_present, "Unexpected Negative-Result Invalidity Banner when valid"
+
+    advisory_present = (
+        "wildlife qc sensitivity advisory" in lower or "wildlife-advisory-banner" in lower
+    )
+    if expect_wildlife_advisory is True:
+        assert advisory_present, "Expected Wildlife QC Sensitivity Advisory banner in HTML"
+    elif expect_wildlife_advisory is False:
+        assert not advisory_present, "Unexpected Wildlife QC Sensitivity Advisory banner in HTML"
 
     return html

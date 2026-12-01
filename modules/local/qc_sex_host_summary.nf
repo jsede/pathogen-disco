@@ -32,7 +32,7 @@ process QC_SEX_AND_HOST_SUMMARY {
     publishDir "${params.outdir}/qc", mode: 'copy'
 
     input:
-    tuple val(meta), path(fastp_json), path(rrna_stats_files), path(spikein_json), path(metacoxi_pileup), path(host_pileup), path(nonhost_counts_json), path(handler_rpm_files)
+    tuple val(meta), path(fastp_json), path(rrna_stats_files), path(spikein_json_files), path(metacoxi_pileup), path(host_pileup), path(nonhost_counts_json), path(handler_rpm_files)
     val manifest_sha256
     path resolved_manifest
     val manifest_map
@@ -80,21 +80,49 @@ import json
 from pathlib import Path
 
 fastp = json.loads(Path("${fastp_json}").read_text(encoding="utf-8"))
-spike = json.loads(Path("${spikein_json}").read_text(encoding="utf-8"))
+spike_path = "${spikein_json_files}"
+spike = json.loads(Path(spike_path).read_text(encoding="utf-8")) if (spike_path and Path(spike_path).exists()) else {}
 nh = json.loads(Path("${nonhost_counts_json}").read_text(encoding="utf-8"))
 handler_rpm = 0.0
 handler_path = "${handler_rpm_files}"
 if handler_path and Path(handler_path).exists():
     handler_rpm = float(json.loads(Path(handler_path).read_text(encoding="utf-8")).get("human_handler_reads_rpm", 0.0))
 
+manifest_obj = json.loads(Path("${resolved_manifest}").read_text(encoding="utf-8"))
+dbs = manifest_obj.get("databases") if isinstance(manifest_obj, dict) else {}
+dbs = dbs if isinstance(dbs, dict) else {}
+opt_specs = [
+    ("SPIKEIN_SCREEN_SKIPPED_NO_DB", ("phix174_ercc92", "spikein"), ("bowtie2_prefix", "path", "db_prefix")),
+    ("KRAKEN2_RRNA_SKIPPED_NO_DB", ("kraken2_silva", "kraken2_rrna"), ("path",)),
+    ("AMRFINDER_SKIPPED_NO_DB", ("amrfinder",), ("path",)),
+    ("UNIVEC_SCREEN_SKIPPED_NO_DB", ("univec",), ("fasta_prefix", "bowtie2_prefix", "path", "db_prefix")),
+    ("REPEAT_SCREEN_SKIPPED_NO_DB", ("dfam_repeats", "repeat_screen"), ("dfam_host_repeats_fasta", "host_class_proteins_dmnd", "path")),
+]
+skipped_optional_dbs = []
+for flag, keys, fields in opt_specs:
+    found = False
+    for k in keys:
+        entry = dbs.get(k)
+        if isinstance(entry, dict):
+            has_field = any(isinstance(entry.get(f), str) and entry.get(f, "").strip() for f in fields)
+            has_refs = isinstance(entry.get("refs"), list) and any(isinstance(r, str) and r.strip() for r in entry["refs"])
+            if has_field or has_refs:
+                found = True
+                break
+    if not found:
+        skipped_optional_dbs.append(flag)
+
 raw_reads = int(fastp.get("summary", {}).get("before_filtering", {}).get("total_reads", 0))
 raw_pairs = max(0, raw_reads // 2)
+after_reads = int(fastp.get("summary", {}).get("after_filtering", {}).get("total_reads", 0))
+post_fastp_pairs = min(raw_pairs, max(0, after_reads // 2)) if after_reads > 0 else None
 nonhost_pairs = min(raw_pairs, max(0, int(nh.get("nonhost_read_pairs", 0))))
 phix = int(spike.get("phix_removed", 0))
 ercc = int(spike.get("ercc_removed", 0))
 
 Path("qc_params.json").write_text(json.dumps({
     "raw_read_pairs": raw_pairs,
+    "post_fastp_read_pairs": post_fastp_pairs,
     "nonhost_read_pairs": nonhost_pairs,
     "phix_removed": phix,
     "ercc_removed": ercc,
@@ -119,7 +147,9 @@ ctx = {
     "input_dna_rna_ng_ul": ${meta.input_dna_rna_ng_ul != null ? meta.input_dna_rna_ng_ul : 'None'},
     "read_layout": "${meta.read_layout ?: 'paired_end'}",
     "raw_read_pairs": raw_pairs,
+    "post_fastp_read_pairs": post_fastp_pairs,
     "nonhost_read_pairs": nonhost_pairs,
+    "skipped_optional_dbs": skipped_optional_dbs,
 }
 Path("${meta.id}.sample_context.json").write_text(json.dumps(ctx, indent=2) + "\\n", encoding="utf-8")
 '
@@ -186,21 +216,49 @@ import json
 from pathlib import Path
 
 fastp = json.loads(Path("${fastp_json}").read_text(encoding="utf-8"))
-spike = json.loads(Path("${spikein_json}").read_text(encoding="utf-8"))
+spike_path = "${spikein_json_files}"
+spike = json.loads(Path(spike_path).read_text(encoding="utf-8")) if (spike_path and Path(spike_path).exists()) else {}
 nh = json.loads(Path("${nonhost_counts_json}").read_text(encoding="utf-8"))
 handler_rpm = 0.0
 handler_path = "${handler_rpm_files}"
 if handler_path and Path(handler_path).exists():
     handler_rpm = float(json.loads(Path(handler_path).read_text(encoding="utf-8")).get("human_handler_reads_rpm", 0.0))
 
+manifest_obj = json.loads(Path("${resolved_manifest}").read_text(encoding="utf-8"))
+dbs = manifest_obj.get("databases") if isinstance(manifest_obj, dict) else {}
+dbs = dbs if isinstance(dbs, dict) else {}
+opt_specs = [
+    ("SPIKEIN_SCREEN_SKIPPED_NO_DB", ("phix174_ercc92", "spikein"), ("bowtie2_prefix", "path", "db_prefix")),
+    ("KRAKEN2_RRNA_SKIPPED_NO_DB", ("kraken2_silva", "kraken2_rrna"), ("path",)),
+    ("AMRFINDER_SKIPPED_NO_DB", ("amrfinder",), ("path",)),
+    ("UNIVEC_SCREEN_SKIPPED_NO_DB", ("univec",), ("fasta_prefix", "bowtie2_prefix", "path", "db_prefix")),
+    ("REPEAT_SCREEN_SKIPPED_NO_DB", ("dfam_repeats", "repeat_screen"), ("dfam_host_repeats_fasta", "host_class_proteins_dmnd", "path")),
+]
+skipped_optional_dbs = []
+for flag, keys, fields in opt_specs:
+    found = False
+    for k in keys:
+        entry = dbs.get(k)
+        if isinstance(entry, dict):
+            has_field = any(isinstance(entry.get(f), str) and entry.get(f, "").strip() for f in fields)
+            has_refs = isinstance(entry.get("refs"), list) and any(isinstance(r, str) and r.strip() for r in entry["refs"])
+            if has_field or has_refs:
+                found = True
+                break
+    if not found:
+        skipped_optional_dbs.append(flag)
+
 raw_reads = int(fastp.get("summary", {}).get("before_filtering", {}).get("total_reads", 0))
 raw_pairs = max(0, raw_reads // 2)
+after_reads = int(fastp.get("summary", {}).get("after_filtering", {}).get("total_reads", 0))
+post_fastp_pairs = min(raw_pairs, max(0, after_reads // 2)) if after_reads > 0 else None
 nonhost_pairs = min(raw_pairs, max(0, int(nh.get("nonhost_read_pairs", 0))))
 phix = int(spike.get("phix_removed", 0))
 ercc = int(spike.get("ercc_removed", 0))
 
 Path("qc_params.json").write_text(json.dumps({
     "raw_read_pairs": raw_pairs,
+    "post_fastp_read_pairs": post_fastp_pairs,
     "nonhost_read_pairs": nonhost_pairs,
     "phix_removed": phix,
     "ercc_removed": ercc,
@@ -225,7 +283,9 @@ ctx = {
     "input_dna_rna_ng_ul": ${meta.input_dna_rna_ng_ul != null ? meta.input_dna_rna_ng_ul : 'None'},
     "read_layout": "${meta.read_layout ?: 'paired_end'}",
     "raw_read_pairs": raw_pairs,
+    "post_fastp_read_pairs": post_fastp_pairs,
     "nonhost_read_pairs": nonhost_pairs,
+    "skipped_optional_dbs": skipped_optional_dbs,
 }
 Path("${meta.id}.sample_context.json").write_text(json.dumps(ctx, indent=2) + "\\n", encoding="utf-8")
 '

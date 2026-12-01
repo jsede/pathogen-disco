@@ -512,7 +512,7 @@ def test_fm_b2_and_fm_t2_3_eve_prf_exempt_and_orf_dedup(tmp_path: Path) -> None:
                 221,
                 1e-90,
                 380.0,
-                "9407",
+                "9402",
                 "Eukaryota",
             ],
             [
@@ -596,7 +596,7 @@ def test_fm_b2_and_fm_t2_3_eve_prf_exempt_and_orf_dedup(tmp_path: Path) -> None:
     assert by_tid[186762].quarantine_status == QuarantineStatus.EVE_ARTIFACT
     assert "rna_virus_in_dna_library_eve" in by_tid[186762].flags
     assert "host_viral_junction_eve_or_chimera" in by_tid[186762].flags
-    assert by_tid[10535].call_tier == "CONFIRMED_PATHOGEN"
+    assert by_tid[10535].call_tier == "CONFIRMED_VIRAL_DETECTION"
     assert by_tid[10535].final_confidence == "high"
 
     # FM-T2-3: raw overlapping ORFs deduplicated inside consensus + PRF CoV (0 stops) vs pseudogene (>=2 stops)
@@ -2680,3 +2680,67 @@ def test_wildlife_viral_housekeeping_step8_stays_low_confidence(tmp_path: Path) 
     assert rec.confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
     assert "conserved_housekeeping_domain:PFAM00012" in rec.warnings
     assert "NOVEL_LINEAGE_CANDIDATE" not in rec.decision_trace
+
+
+def test_load_taxdump_bom_and_ictv_vmr_variant_headers(tmp_path: Path) -> None:
+    """M1a: UTF-8 BOM on taxonomy_tsv & ictv_vmr, variant ICTV headers, and strict unexpected-header error."""
+    tax_tsv = tmp_path / "taxonomy_bom.tsv"
+    tax_tsv.write_bytes(
+        b"\xef\xbb\xbf"
+        + b"taxid\tdomain\tfamily\tgenus\tspecies\n"
+        + b"11072\tViruses\tFlaviviridae\tOrthoflavivirus\tJapanese encephalitis virus\n"
+    )
+    ictv_variant = tmp_path / "ictv_variant.tsv"
+    ictv_variant.write_bytes(
+        b"\xef\xbb\xbf"
+        + b"Virus NCBI TaxID\tICTV Species\n"
+        + b"11072\tOrthoflavivirus japonicum\n"
+    )
+    idx = load_taxdump(taxonomy_tsv=tax_tsv, ictv_vmr=ictv_variant)
+    assert idx.names[11072] == "Japanese encephalitis virus"
+    assert idx.ictv_binomials[11072] == "Orthoflavivirus japonicum"
+
+    bad_ictv = tmp_path / "ictv_bad.tsv"
+    bad_ictv.write_text("Realm\tFamily\nRiboviria\tFlaviviridae\n", encoding="utf-8")
+    with pytest.raises(SchemaValidationError, match="missing required TaxID or Species columns"):
+        load_taxdump(taxonomy_tsv=tax_tsv, ictv_vmr=bad_ictv)
+
+
+def test_load_taxdump_tsv_unmatched_quotes_and_large_fields(tmp_path: Path) -> None:
+    """M1a r2: TSV taxonomy_tsv & ictv_vmr use QUOTE_NONE (no row swallowing on unmatched '\"') and raise field_size_limit."""
+    large_species = "Virus_" + ("x" * 180_000)
+    tax_tsv = tmp_path / "taxonomy_quotes.tsv"
+    tax_tsv.write_text(
+        "taxid\tdomain\tspecies\n"
+        '99010\tViruses\t"Hypothetical virus\n'
+        "99011\tViruses\tNormal virus\n"
+        f"99012\tViruses\t{large_species}\n",
+        encoding="utf-8",
+    )
+    ictv_tsv = tmp_path / "ictv_quotes.tsv"
+    ictv_tsv.write_text(
+        "NCBI TaxID\tICTV Species\n"
+        '99010\t"Hypothetical virus binomial\n'
+        "99011\tNormal virus binomial\n"
+        f"99012\t{large_species}\n",
+        encoding="utf-8",
+    )
+    idx = load_taxdump(taxonomy_tsv=tax_tsv, ictv_vmr=ictv_tsv)
+    assert 99010 in idx.nodes
+    assert 99011 in idx.nodes
+    assert 99012 in idx.nodes
+    assert idx.names[99010] == '"Hypothetical virus'
+    assert idx.names[99011] == "Normal virus"
+    assert idx.ictv_binomials[99010] == '"Hypothetical virus binomial'
+    assert idx.ictv_binomials[99011] == "Normal virus binomial"
+    assert idx.ictv_binomials[99012] == large_species
+
+    # Comma-delimited ICTV CSV preserves standard CSV quoting
+    ictv_csv = tmp_path / "ictv_quoted.csv"
+    ictv_csv.write_text(
+        'NCBI TaxID,ICTV Species\n"99010,99011","Quoted, Binomial"\n',
+        encoding="utf-8",
+    )
+    idx_csv = load_taxdump(taxonomy_tsv=tax_tsv, ictv_vmr=ictv_csv)
+    assert idx_csv.ictv_binomials[99010] == "Quoted, Binomial"
+    assert idx_csv.ictv_binomials[99011] == "Quoted, Binomial"

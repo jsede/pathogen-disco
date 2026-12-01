@@ -3,7 +3,7 @@ process BATCH_QC {
     label 'process_batch_qc'
     label 'container_core'
 
-    publishDir "${params.outdir}/batch_qc", mode: 'copy', saveAs: { fn -> fn.tokenize('/').last() }
+    publishDir "${params.outdir}/batch_qc", mode: 'copy', saveAs: { fn -> fn.tokenize('/').last() == 'batch_qc_summary.json' ? 'batch_qc_summary.json' : null }
 
     input:
     path taxon_summaries

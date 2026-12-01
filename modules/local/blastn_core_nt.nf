@@ -20,6 +20,10 @@ process BLASTN_CORE_NT {
     def do_stage = (stage_core_nt_to_jobfs || stage_policy == 'always') ? 1 : 0
     """
     set -euo pipefail
+    export TMPDIR="\${NXF_TASK_WORKDIR:-\${PBS_JOBFS:-/tmp}}"
+    [ -d "\${TMPDIR}" ] || mkdir -p "\${TMPDIR}"
+    JOBFS_ROOT="\${PBS_JOBFS:-\${NXF_TASK_WORKDIR:-}}"
+
     OUT="${meta.id}.${chunk_fa.baseName}.blastn.tsv"
     printf "qseqid\\tqlen\\tsseqid\\tstitle\\tpident\\tlength\\tqstart\\tqend\\tsstart\\tsend\\tevalue\\tbitscore\\tstaxids\\tsskingdoms\\n" > "\${OUT}"
 
@@ -28,21 +32,39 @@ process BLASTN_CORE_NT {
     fi
 
     DB_TO_USE="${db_prefix}"
-    if [ ${do_stage} -eq 1 ] && [ -n "\${PBS_JOBFS:-}" ] && [ -d "\${PBS_JOBFS}" ] && [ -n "${db_dir}" ] && [ -d "${db_dir}" ]; then
-        check_jobfs_headroom.sh "\${PBS_JOBFS}" "${db_dir}" 20
-        mkdir -p "\${PBS_JOBFS}/core_nt"
-        cp -a "${db_dir}/." "\${PBS_JOBFS}/core_nt/"
-        DB_TO_USE="\${PBS_JOBFS}/core_nt/\$(basename "${db_prefix}")"
+    DB_DIR_TO_USE="${db_dir}"
+    if [ ${do_stage} -eq 1 ] && [ -n "\${JOBFS_ROOT}" ] && [ -d "\${JOBFS_ROOT}" ] && [ -n "${db_dir}" ] && [ -d "${db_dir}" ]; then
+        check_jobfs_headroom.sh "\${JOBFS_ROOT}" "${db_dir}" 20
+        mkdir -p "\${JOBFS_ROOT}/core_nt"
+        cp -a "${db_dir}/." "\${JOBFS_ROOT}/core_nt/"
+        DB_DIR_TO_USE="\${JOBFS_ROOT}/core_nt"
+        DB_TO_USE="\${DB_DIR_TO_USE}/\$(basename "${db_prefix}")"
+    fi
+    if [ -z "\${DB_DIR_TO_USE}" ]; then
+        DB_DIR_TO_USE="\$(dirname "\${DB_TO_USE}")"
     fi
 
-    blastn -task megablast \\
-        -db "\${DB_TO_USE}" \\
-        -query "${chunk_fa}" \\
-        -max_hsps ${params.blast_max_hsps} \\
-        -max_target_seqs ${params.blast_max_target_seqs} \\
-        -evalue ${params.blast_evalue} \\
-        -num_threads ${task.cpus} \\
-        -outfmt "6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore staxids sskingdoms" >> "\${OUT}"
+    if [ -s "\${DB_DIR_TO_USE}/taxdb.btd" ] && [ -s "\${DB_DIR_TO_USE}/taxdb.bti" ]; then
+        export BLASTDB="\${DB_DIR_TO_USE}"
+        blastn -task megablast \\
+            -db "\${DB_TO_USE}" \\
+            -query "${chunk_fa}" \\
+            -max_hsps ${params.blast_max_hsps} \\
+            -max_target_seqs ${params.blast_max_target_seqs} \\
+            -evalue ${params.blast_evalue} \\
+            -num_threads ${task.cpus} \\
+            -outfmt "6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore staxids sskingdoms" >> "\${OUT}"
+    else
+        blastn -task megablast \\
+            -db "\${DB_TO_USE}" \\
+            -query "${chunk_fa}" \\
+            -max_hsps ${params.blast_max_hsps} \\
+            -max_target_seqs ${params.blast_max_target_seqs} \\
+            -evalue ${params.blast_evalue} \\
+            -num_threads ${task.cpus} \\
+            -outfmt "6 qseqid qlen sseqid stitle pident length qstart qend sstart send evalue bitscore staxids" \\
+            | awk 'BEGIN{OFS="\\t"} {print \$0, "N/A"}' >> "\${OUT}"
+    fi
     """
 
     stub:

@@ -27,6 +27,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pathogen_disco"]
+include = [
+    "src/pathogen_disco/**/*.py",
+    "src/pathogen_disco/reporting/templates/*.css",
+    "src/pathogen_disco/reporting/templates/*.js",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

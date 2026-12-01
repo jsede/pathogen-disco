@@ -3,6 +3,11 @@ process UNASSEMBLED_EXTRACT {
     label 'process_low'
     label 'container_assemble'
 
+    publishDir "${params.outdir}/reads",
+        pattern: "*_unasm_R{1,2}.fastq.gz",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() == 'full')
+
     input:
     tuple val(meta), path(contigs_bam), path(contigs_bai), path(r1), path(r2), val(n_contigs)
 

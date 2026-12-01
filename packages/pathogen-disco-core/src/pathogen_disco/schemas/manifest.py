@@ -22,8 +22,52 @@ DEFAULT_GADI_SITE_ROOT: str = "/g/data/xb25/SiftDx"
 DEFAULT_GADI_BACKUP_ROOT: str = "/g/data/on47/backup-db"
 DEFAULT_GADI_REQUIRED_STORAGE: list[str] = ["gdata/xb25", "gdata/on47"]
 JOBFS_HEADROOM_GB: float = 50.0
+DEFAULT_TIER1_WATCHLIST_VERSION: str = "2026.11.2"
 
 StageToJobfsPolicy = Literal["always", "direct_gdata", "never", "if_fits"]
+Tier1Category = Literal["virus", "bacteria", "fungi", "parasite"]
+
+OPTIONAL_DB_KEYS: frozenset[str] = frozenset(
+    {
+        "phix174_ercc92",
+        "spikein",
+        "kraken2_silva",
+        "kraken2_rrna",
+        "amrfinder",
+        "univec",
+        "dfam_repeats",
+        "repeat_screen",
+        "kraken2_hprc",
+        "sortmerna_rrna",
+        "ribodetector",
+        "contaminant_blocklist",
+        "pfam_viral_hmms",
+        "ictv_vmr",
+    }
+)
+
+_DB_LOCATION_STR_FIELDS: tuple[str, ...] = (
+    "path",
+    "db_prefix",
+    "bowtie2_prefix",
+    "fasta_prefix",
+    "taxonomy_tsv",
+    "pfam_hmm",
+    "viral_hallmark_hmm",
+    "fcs_blocklist_tsv",
+    "dfam_host_repeats_fasta",
+    "host_class_proteins_dmnd",
+    "clinical_commensals_tsv",
+)
+
+
+def _has_nonempty_location(entry_dict: Mapping[str, Any]) -> bool:
+    for field_name in _DB_LOCATION_STR_FIELDS:
+        val = entry_dict.get(field_name)
+        if isinstance(val, str) and val.strip():
+            return True
+    refs = entry_dict.get("refs")
+    return bool(isinstance(refs, list) and any(isinstance(r, str) and r.strip() for r in refs))
 
 
 def _is_unresolved_placeholder(value: str | None) -> bool:
@@ -158,6 +202,406 @@ class HostSpec(BaseModel):
         return self
 
 
+class Tier1WatchlistEntry(BaseModel):
+    """Single curated TaxID entry in the version-pinned Tier-1 high-consequence watchlist."""
+
+    taxid: int = Field(gt=0)
+    scientific_name: str = Field(min_length=1)
+    rank: str = "species"
+    category: Tier1Category
+    notes: str | None = None
+
+    @field_validator("scientific_name", "rank")
+    @classmethod
+    def _validate_nonempty_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Tier1WatchlistEntry text fields must be non-empty")
+        return cleaned
+
+
+def default_tier1_watchlist_entries() -> list[Tier1WatchlistEntry]:
+    """Return the bundled 57-TaxID curated clinical/zoonotic/notifiable Tier-1 watchlist."""
+    specs: tuple[tuple[int, str, str, Tier1Category, str], ...] = (
+        (
+            11266,
+            "Filoviridae",
+            "family",
+            "virus",
+            "Ebola, Marburg, Lloviu, Cuevavirus (BSL-4 hemorrhagic fevers)",
+        ),
+        (
+            11617,
+            "Arenaviridae",
+            "family",
+            "virus",
+            "Lassa, Machupo, Junin, Guanarito, Sabia, LCMV",
+        ),
+        (1980415, "Nairoviridae", "family", "virus", "Crimean-Congo hemorrhagic fever virus"),
+        (1980413, "Hantaviridae", "family", "virus", "Hantaan, Sin Nombre, Andes, Dobrava"),
+        (
+            1980418,
+            "Phenuiviridae",
+            "family",
+            "virus",
+            "Rift Valley fever virus, SFTSV/Dabie bandavirus",
+        ),
+        (
+            1980416,
+            "Peribunyaviridae",
+            "family",
+            "virus",
+            "Oropouche, La Crosse, Ngari/Bunyamwera",
+        ),
+        (
+            11158,
+            "Paramyxoviridae",
+            "family",
+            "virus",
+            "Hendra, Nipah, Measles, Menangle, Cedar",
+        ),
+        (
+            260964,
+            "Henipavirus",
+            "genus",
+            "virus",
+            "Henipavirus genus (explicit high-priority zoonotic genus)",
+        ),
+        (3052223, "Henipavirus hendraense", "species", "virus", "Hendra virus"),
+        (
+            3052225,
+            "Henipavirus nipahense",
+            "species",
+            "virus",
+            "Nipah virus",
+        ),
+        (
+            11286,
+            "Lyssavirus",
+            "genus",
+            "virus",
+            "Rabies virus, Australian bat lyssavirus, Duvenhage, Mokola",
+        ),
+        (
+            10242,
+            "Orthopoxvirus",
+            "genus",
+            "virus",
+            "Variola (smallpox), Mpox, Vaccinia, Cowpox",
+        ),
+        (
+            11118,
+            "Coronaviridae",
+            "family",
+            "virus",
+            "SARS-CoV-2, SARS-CoV, MERS-CoV, bat sarbeco/nobecoviruses",
+        ),
+        (
+            3418604,
+            "Betacoronavirus pandemicum",
+            "species",
+            "virus",
+            "SARS-CoV-2 / SARSr-CoV ICTV species",
+        ),
+        (
+            1335626,
+            "Middle East respiratory syndrome-related coronavirus",
+            "isolate",
+            "virus",
+            "MERS-CoV",
+        ),
+        (
+            3044782,
+            "Orthoflavivirus",
+            "genus",
+            "virus",
+            "Yellow fever, Dengue, JEV, WNV, TBEV, Murray Valley, Zika (excludes Pegivirus/Pestivirus)",
+        ),
+        (
+            11019,
+            "Alphavirus",
+            "genus",
+            "virus",
+            "EEEV, VEEV, WEEV, Chikungunya, Ross River",
+        ),
+        (
+            11308,
+            "Orthomyxoviridae",
+            "family",
+            "virus",
+            "Influenza A/B/C/D, Thogotovirus",
+        ),
+        (
+            178830,
+            "Bornaviridae",
+            "family",
+            "virus",
+            "Borna disease virus 1, variegated squirrel bornavirus 1",
+        ),
+        (1392, "Bacillus anthracis", "species", "bacteria", "Anthrax (Tier-1 Select Agent)"),
+        (632, "Yersinia pestis", "species", "bacteria", "Plague (Tier-1 Select Agent)"),
+        (
+            263,
+            "Francisella tularensis",
+            "species",
+            "bacteria",
+            "Tularemia (Tier-1 Select Agent)",
+        ),
+        (13373, "Burkholderia mallei", "species", "bacteria", "Glanders (Tier-1 Select Agent)"),
+        (
+            28450,
+            "Burkholderia pseudomallei",
+            "species",
+            "bacteria",
+            "Melioidosis (Tier-1 Select Agent)",
+        ),
+        (
+            777,
+            "Coxiella burnetii",
+            "species",
+            "bacteria",
+            "Q fever (Select Agent / notifiable)",
+        ),
+        (
+            29459,
+            "Brucella melitensis",
+            "species",
+            "bacteria",
+            "Brucellosis (classical pathogenic Brucella)",
+        ),
+        (
+            235,
+            "Brucella abortus",
+            "species",
+            "bacteria",
+            "Brucellosis (classical pathogenic Brucella)",
+        ),
+        (
+            29461,
+            "Brucella suis",
+            "species",
+            "bacteria",
+            "Brucellosis (classical pathogenic Brucella)",
+        ),
+        (
+            36855,
+            "Brucella canis",
+            "species",
+            "bacteria",
+            "Brucellosis (canine/human pathogen)",
+        ),
+        (
+            236,
+            "Brucella ovis",
+            "species",
+            "bacteria",
+            "Brucellosis (ovine pathogen)",
+        ),
+        (
+            120577,
+            "Brucella ceti",
+            "species",
+            "bacteria",
+            "Brucellosis (marine mammal pathogen)",
+        ),
+        (
+            120576,
+            "Brucella pinnipedialis",
+            "species",
+            "bacteria",
+            "Brucellosis (marine mammal pathogen)",
+        ),
+        (
+            1218315,
+            "Brucella inopinata",
+            "species",
+            "bacteria",
+            "Brucellosis (atypical pathogenic Brucella)",
+        ),
+        (
+            1773,
+            "Mycobacterium tuberculosis",
+            "species",
+            "bacteria",
+            "Tuberculosis (high-consequence notifiable)",
+        ),
+        (
+            782,
+            "Rickettsia prowazekii",
+            "species",
+            "bacteria",
+            "Epidemic typhus (Select Agent)",
+        ),
+        (784, "Orientia tsutsugamushi", "species", "bacteria", "Scrub typhus"),
+        (
+            1491,
+            "Clostridium botulinum",
+            "species",
+            "bacteria",
+            "Botulism (Tier-1 Select Agent)",
+        ),
+        (666, "Vibrio cholerae", "species", "bacteria", "Cholera (notifiable)"),
+        (173, "Leptospira interrogans", "species", "bacteria", "Leptospirosis"),
+        (
+            83554,
+            "Chlamydia psittaci",
+            "species",
+            "bacteria",
+            "Psittacosis (zoonotic notifiable)",
+        ),
+        (
+            487,
+            "Neisseria meningitidis",
+            "species",
+            "bacteria",
+            "Meningococcal disease (sterile/CSF priority)",
+        ),
+        (
+            1639,
+            "Listeria monocytogenes",
+            "species",
+            "bacteria",
+            "Listeriosis (sterile/CSF priority)",
+        ),
+        (
+            5833,
+            "Plasmodium falciparum",
+            "species",
+            "parasite",
+            "Human malaria (falciparum)",
+        ),
+        (
+            5855,
+            "Plasmodium vivax",
+            "species",
+            "parasite",
+            "Human malaria (vivax)",
+        ),
+        (
+            5858,
+            "Plasmodium malariae",
+            "species",
+            "parasite",
+            "Human malaria (malariae)",
+        ),
+        (
+            36330,
+            "Plasmodium ovale",
+            "species",
+            "parasite",
+            "Human malaria (ovale; covers curtisi/wallikeri)",
+        ),
+        (
+            5850,
+            "Plasmodium knowlesi",
+            "species",
+            "parasite",
+            "Zoonotic/human malaria (knowlesi)",
+        ),
+        (
+            5693,
+            "Trypanosoma cruzi",
+            "species",
+            "parasite",
+            "Chagas disease",
+        ),
+        (
+            5691,
+            "Trypanosoma brucei",
+            "species",
+            "parasite",
+            "African trypanosomiasis (sleeping sickness)",
+        ),
+        (5658, "Leishmania", "genus", "parasite", "Visceral/cutaneous leishmaniasis"),
+        (
+            5811,
+            "Toxoplasma gondii",
+            "species",
+            "parasite",
+            "Toxoplasmosis (neurotropic/congenital)",
+        ),
+        (
+            5763,
+            "Naegleria fowleri",
+            "species",
+            "parasite",
+            "Primary amoebic meningoencephalitis",
+        ),
+        (
+            66527,
+            "Balamuthia mandrillaris",
+            "species",
+            "parasite",
+            "Granulomatous amoebic encephalitis",
+        ),
+        (5207, "Cryptococcus neoformans", "species", "fungi", "Cryptococcal meningitis"),
+        (
+            498019,
+            "Candidozyma auris",
+            "species",
+            "fungi",
+            "Candida auris (urgent AMR fungal threat)",
+        ),
+        (5501, "Coccidioides immitis", "species", "fungi", "Coccidioidomycosis"),
+        (199306, "Coccidioides posadasii", "species", "fungi", "Coccidioidomycosis"),
+    )
+    return [
+        Tier1WatchlistEntry(
+            taxid=tid,
+            scientific_name=sci_name,
+            rank=rank,
+            category=category,
+            notes=notes,
+        )
+        for tid, sci_name, rank, category, notes in specs
+    ]
+
+
+class Tier1WatchlistConfig(BaseModel):
+    """Version-pinned Tier-1 high-consequence pathogen watchlist configuration."""
+
+    version: str = Field(default=DEFAULT_TIER1_WATCHLIST_VERSION, min_length=1)
+    source: str = Field(default="pathogen-disco-curated-default", min_length=1)
+    match_descendants: bool = True
+    entries: list[Tier1WatchlistEntry] = Field(default_factory=default_tier1_watchlist_entries)
+
+    @field_validator("version", "source")
+    @classmethod
+    def _validate_nonempty_meta(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Tier1WatchlistConfig version and source must be non-empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_unique_taxids(self) -> Tier1WatchlistConfig:
+        seen: set[int] = set()
+        dups: list[int] = []
+        for entry in self.entries:
+            if entry.taxid in seen:
+                dups.append(entry.taxid)
+            seen.add(entry.taxid)
+        if dups:
+            dup_str = ", ".join(str(t) for t in sorted(set(dups)))
+            raise ValueError(f"Duplicate TaxID(s) in tier1_watchlist.entries: {dup_str}")
+        return self
+
+    @property
+    def taxids(self) -> frozenset[int]:
+        """Return set of configured Tier-1 watchlist TaxIDs."""
+        return frozenset(entry.taxid for entry in self.entries)
+
+    @property
+    def entry_by_taxid(self) -> dict[int, Tier1WatchlistEntry]:
+        """Return lookup mapping from TaxID to Tier1WatchlistEntry."""
+        return {entry.taxid: entry for entry in self.entries}
+
+
+def default_tier1_watchlist_config() -> Tier1WatchlistConfig:
+    """Return the default version-pinned Tier-1 watchlist configuration."""
+    return Tier1WatchlistConfig()
+
+
 class ManifestOverride(BaseModel):
     """Key-granularity database/host override requiring explicit audit reason."""
 
@@ -165,9 +609,10 @@ class ManifestOverride(BaseModel):
     site_root: str | None = None
     required_gadi_storage: list[str] | None = None
     taxonomy: dict[str, Any] | None = None
-    databases: dict[str, dict[str, Any]] | None = None
+    databases: dict[str, dict[str, Any] | None] | None = None
     hosts: dict[str, dict[str, Any]] | None = None
     containers: dict[str, str] | None = None
+    tier1_watchlist: dict[str, Any] | None = None
 
     @field_validator("override_reason")
     @classmethod
@@ -196,7 +641,25 @@ class DatabaseManifest(BaseModel):
     databases: dict[str, DatabaseEntry] = Field(default_factory=dict)
     hosts: dict[str, HostSpec] = Field(default_factory=dict)
     containers: dict[str, str] = Field(default_factory=dict)
+    tier1_watchlist: Tier1WatchlistConfig = Field(default_factory=default_tier1_watchlist_config)
     override_reasons: list[str] = Field(default_factory=list)
+
+    @field_validator("databases", mode="before")
+    @classmethod
+    def _normalize_optional_databases(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            return value
+        normalized: dict[str, Any] = {}
+        for db_key, db_val in value.items():
+            if db_key in OPTIONAL_DB_KEYS:
+                if db_val is None:
+                    continue
+                if isinstance(db_val, Mapping) and not _has_nonempty_location(db_val):
+                    continue
+            normalized[db_key] = db_val
+        return normalized
 
 
 def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -275,6 +738,9 @@ def apply_manifest_override(
     if override.databases is not None:
         dbs = dict(data["databases"])
         for db_key, db_patch in override.databases.items():
+            if db_patch is None:
+                dbs.pop(db_key, None)
+                continue
             existing = dict(dbs.get(db_key, {}))
             existing.update(db_patch)
             dbs[db_key] = existing
@@ -293,6 +759,11 @@ def apply_manifest_override(
         containers.update(override.containers)
         data["containers"] = containers
 
+    if override.tier1_watchlist is not None:
+        wl_data = dict(data["tier1_watchlist"])
+        wl_data.update(override.tier1_watchlist)
+        data["tier1_watchlist"] = wl_data
+
     reasons = list(data.get("override_reasons", []))
     reasons.append(override.override_reason)
     data["override_reasons"] = reasons
@@ -302,7 +773,7 @@ def apply_manifest_override(
 
 
 def _read_yaml_or_json(path: Path) -> dict[str, Any]:
-    raw_text = path.read_text(encoding="utf-8")
+    raw_text = path.read_text(encoding="utf-8-sig")
     loaded = yaml.safe_load(raw_text)
     if not isinstance(loaded, dict):
         raise ValueError(f"Expected mapping object in {path}, got {type(loaded).__name__}")
@@ -365,8 +836,8 @@ def default_gadi_manifest() -> DatabaseManifest:
             "diamond_nr": DatabaseEntry(
                 path="${site_root}/diamond/clustered_nr.dmnd",
                 approx_size_gb=180.0,
-                stage_to_jobfs_policy="always",
-                recommended_jobfs_gb=300.0,
+                stage_to_jobfs_policy="direct_gdata",
+                recommended_jobfs_gb=20.0,
                 required_gadi_storage=["gdata/xb25"],
             ),
             "kraken2_pluspfp": DatabaseEntry(
@@ -374,6 +845,13 @@ def default_gadi_manifest() -> DatabaseManifest:
                 approx_size_gb=92.0,
                 stage_to_jobfs_policy="direct_gdata",
                 recommended_jobfs_gb=150.0,
+                required_gadi_storage=["gdata/xb25"],
+            ),
+            "kraken2_hprc": DatabaseEntry(
+                path="${site_root}/kraken2/HPRC_db/",
+                approx_size_gb=4.7,
+                stage_to_jobfs_policy="direct_gdata",
+                recommended_jobfs_gb=10.0,
                 required_gadi_storage=["gdata/xb25"],
             ),
             "cdd_rpsblast": DatabaseEntry(
@@ -391,13 +869,59 @@ def default_gadi_manifest() -> DatabaseManifest:
             ),
         },
         hosts={
+            "Anser_anser": HostSpec(
+                host_taxid=8843,
+                assembly="bAnsAns1.hap1.1",
+                accession="GCA_964211835.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Anser_anser/Anser_anser"
+                ),
+                expected_host_class="Aves",
+                sex_system="ZW",
+                sex_check_supported=False,
+            ),
+            "Eolophus_roseicapilla": HostSpec(
+                host_taxid=176039,
+                assembly="ASM4020769v1",
+                accession="GCA_040207695.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Eolophus_roseicapilla/Eolophus_roseicapilla"
+                ),
+                expected_host_class="Aves",
+                sex_check_supported=False,
+            ),
+            "Equus_caballus": HostSpec(
+                host_taxid=9796,
+                assembly="TB-T2T",
+                accession="GCA_041296265.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Equus_caballus/Equus_caballus"
+                ),
+                expected_host_class="Mammalia",
+                sex_check_supported=False,
+            ),
+            "Felis_catus": HostSpec(
+                host_taxid=9685,
+                assembly="F.catus_OcraZ1_1.0",
+                accession="GCA_051911835.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Felis_catus/Felis_catus"
+                ),
+                expected_host_class="Mammalia",
+                sex_system="XY",
+                sex_check_supported=False,
+            ),
             "Homo_sapiens": HostSpec(
                 host_taxid=9606,
                 assembly="T2T-CHM13v2.0+IPD-IMGT-HLA-v3.55+MT",
                 accession="GCF_009914755.1",
                 fcs_screened=True,
                 hostile_masked_bowtie2_prefix=(
-                    "${site_root}/bowtie2/hosts_masked/Homo_sapiens/Homo_sapiens_masked"
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Homo_sapiens/Homo_sapiens"
                 ),
                 expected_host_class="Mammalia",
                 sex_system="XY",
@@ -408,27 +932,48 @@ def default_gadi_manifest() -> DatabaseManifest:
                 mito="NC_012920.1",
                 sex_check_supported=True,
             ),
+            "Nymphicus_hollandicus": HostSpec(
+                host_taxid=13180,
+                assembly="ASM982343v2",
+                accession="GCA_009823435.2",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Nymphicus_hollandicus/Nymphicus_hollandicus"
+                ),
+                expected_host_class="Aves",
+                sex_check_supported=False,
+            ),
+            "Psittacula_echo": HostSpec(
+                host_taxid=232653,
+                assembly="bPsiEch3.1",
+                accession="GCA_963264785.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Psittacula_echo/Psittacula_echo"
+                ),
+                expected_host_class="Aves",
+                sex_check_supported=False,
+            ),
             "Pteropus_alecto": HostSpec(
-                host_taxid=9407,
+                host_taxid=9402,
                 assembly="ASM32557v1",
                 accession="GCF_000325575.1",
                 fcs_screened=True,
                 hostile_masked_bowtie2_prefix=(
-                    "${site_root}/bowtie2/hosts_masked/Pteropus_alecto/Pteropus_alecto_masked"
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Pteropus_alecto/Pteropus_alecto"
                 ),
                 expected_host_class="Mammalia",
                 sex_check_supported=False,
             ),
-            "Anser_anser": HostSpec(
-                host_taxid=8843,
-                assembly="bAnsAns1.hap1.1",
-                accession="GCA_964211835.1",
+            "Rousettus_aegyptiacus": HostSpec(
+                host_taxid=9407,
+                assembly="mRouAeg1.p",
+                accession="GCF_014176215.1",
                 fcs_screened=False,
                 hostile_masked_bowtie2_prefix=(
-                    "${site_root}/bowtie2/hosts_masked/Anser_anser/Anser_anser_masked"
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Rousettus_aegyptiacus/Rousettus_aegyptiacus"
                 ),
-                expected_host_class="Aves",
-                sex_system="ZW",
+                expected_host_class="Mammalia",
                 sex_check_supported=False,
             ),
             "Sus_scrofa": HostSpec(
@@ -437,12 +982,24 @@ def default_gadi_manifest() -> DatabaseManifest:
                 accession="GCF_000003025.6",
                 fcs_screened=True,
                 hostile_masked_bowtie2_prefix=(
-                    "${site_root}/bowtie2/hosts_masked/Sus_scrofa/Sus_scrofa_masked"
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Sus_scrofa/Sus_scrofa"
                 ),
                 expected_host_class="Mammalia",
                 sex_system="XY",
                 chrX="NC_010461.5",
                 chrY="NC_010462.3",
+                sex_check_supported=False,
+            ),
+            "Trichoglossus_moluccanus": HostSpec(
+                host_taxid=1549204,
+                assembly="ASM4105322v1",
+                accession="GCA_041053225.1",
+                fcs_screened=False,
+                hostile_masked_bowtie2_prefix=(
+                    f"{DEFAULT_GADI_BACKUP_ROOT}/bowtie2/Trichoglossus_moluccanus/"
+                    "Trichoglossus_moluccanus"
+                ),
+                expected_host_class="Aves",
                 sex_check_supported=False,
             ),
         },

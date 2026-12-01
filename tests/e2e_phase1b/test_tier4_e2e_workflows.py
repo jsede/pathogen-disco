@@ -81,6 +81,7 @@ def test_t4_01_clinical_rna_cohort_with_ntc_and_zero_contig_csf(tmp_path: Path) 
 
     assert res.find_outputs("*sample_report.html")
     assert res.find_outputs("*sample_report.json")
+    assert res.find_outputs("cohort_report.html")
     assert res.find_outputs("cohort_summary.tsv")
     assert res.find_outputs("organism_summary.tsv")
     prov_files = res.find_outputs("provenance.json")
@@ -109,6 +110,7 @@ def test_t4_02_clinical_dna_cohort_with_dedup_and_non_null_tpm(tmp_path: Path) -
 
     assert res.find_outputs("batch_qc_summary.json")
     assert res.find_outputs("*sample_report.json")
+    assert res.find_outputs("cohort_report.html")
 
     ab_files = [
         *res.find_outputs("*abundance*.tsv"),
@@ -159,6 +161,7 @@ def test_t4_03_wildlife_rna_pteropus_alecto_no_hprc_depletion(tmp_path: Path) ->
 
     assert res.find_outputs("batch_qc_summary.json")
     assert res.find_outputs("*sample_report.json")
+    assert res.find_outputs("cohort_report.html")
 
 
 def test_t4_04_wildlife_dna_anser_anser_zw_safe_and_rrna_bypass(tmp_path: Path) -> None:
@@ -184,6 +187,7 @@ def test_t4_04_wildlife_dna_anser_anser_zw_safe_and_rrna_bypass(tmp_path: Path) 
     assert "hprc_deplete" not in roles
     assert res.find_outputs("batch_qc_summary.json")
     assert res.find_outputs("*sample_report.json")
+    assert res.find_outputs("cohort_report.html")
 
 
 def test_t4_05_gadi_offline_provisioning_preflight_accounting_shadow_audit(tmp_path: Path) -> None:

@@ -188,7 +188,7 @@ def test_metacoxi_empty_taxdump_merged_cycle_deleted_and_slice(tmp_path: Path) -
     taxdump = tmp_path / "taxdump"
     taxdump.mkdir()
     (taxdump / "merged.dmp").write_text(
-        "999001\t|\t9407\t|\n777001\t|\t777002\t|\n777002\t|\t777001\t|\n",
+        "999001\t|\t9402\t|\n777001\t|\t777002\t|\n777002\t|\t777001\t|\n",
         encoding="utf-8",
     )
     (taxdump / "delnodes.dmp").write_text("888888\t|\n", encoding="utf-8")
@@ -206,10 +206,10 @@ def test_metacoxi_empty_taxdump_merged_cycle_deleted_and_slice(tmp_path: Path) -
         RunMode.WILDLIFE,
         pileup,
         meta,
-        declared_host_taxid=9407,
+        declared_host_taxid=9402,
         taxdump_dir=taxdump,
     )
-    assert info_td["host_coi_top_taxid"] == 9407
+    assert info_td["host_coi_top_taxid"] == 9402
     assert info_td["host_coi_concordant"] is True
     assert "COI_DELETED_TAXID" in info_td["qc_flags"]
     assert df_td.filter(pl.col("species_name") == "Deleted species")["species_taxid"].to_list() == [
@@ -223,7 +223,7 @@ def test_metacoxi_empty_taxdump_merged_cycle_deleted_and_slice(tmp_path: Path) -
     slice_tsv = tmp_path / "coi_slice.tsv"
     slice_tsv.write_text(
         "old_taxid\tnew_taxid\tstatus\tscientific_name\tphylum\tclass\n"
-        "999001\t9407\tactive\tPteropus alecto\tChordata\tMammalia\n",
+        "999001\t9402\tactive\tPteropus alecto\tChordata\tMammalia\n",
         encoding="utf-8",
     )
     pileup_slice = _write_pileup(
@@ -235,10 +235,10 @@ def test_metacoxi_empty_taxdump_merged_cycle_deleted_and_slice(tmp_path: Path) -
         RunMode.WILDLIFE,
         pileup_slice,
         meta,
-        declared_host_taxid=9407,
+        declared_host_taxid=9402,
         coi_taxid_slice=slice_tsv,
     )
-    assert info_slice["host_coi_top_taxid"] == 9407
+    assert info_slice["host_coi_top_taxid"] == 9402
     assert info_slice["host_coi_concordant"] is True
 
 
@@ -247,9 +247,9 @@ def test_metacoxi_clinical_swap_vs_pooled_wildlife_and_parasite(tmp_path: Path) 
         tmp_path / "meta.tsv",
         [
             {
-                "Accession": "COI_9407",
+                "Accession": "COI_9402",
                 "Species": "Pteropus alecto",
-                "Species_Taxid": 9407,
+                "Species_Taxid": 9402,
                 "host": "Pteropus alecto",
             },
             {
@@ -284,14 +284,14 @@ def test_metacoxi_clinical_swap_vs_pooled_wildlife_and_parasite(tmp_path: Path) 
     pooled = _write_pileup(
         tmp_path / "pooled.tsv",
         [
-            ["COI_9407", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
+            ["COI_9402", 40.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 38.0, 5.0],
             ["COI_9408", 38.0, 658, 0.42, 82.0, 540, 170, 170, 0.42, 36.0, 5.0],
             ["COI_9406", 34.0, 658, 0.42, 80.0, 520, 150, 150, 0.42, 32.0, 5.0],
             ["COI_TICK", 12.0, 658, 0.39, 60.0, 400, 44, 43, 0.40, 11.0, 3.0],
         ],
     )
     _, info_pooled = profile_metacoxi(
-        "W_POOL", RunMode.WILDLIFE, pooled, meta, declared_host_taxid=9407
+        "W_POOL", RunMode.WILDLIFE, pooled, meta, declared_host_taxid=9402
     )
     assert info_pooled["host_coi_concordant"] is True
     assert "HOST_COI_MISMATCH" not in info_pooled["qc_flags"]
@@ -302,11 +302,11 @@ def test_metacoxi_clinical_swap_vs_pooled_wildlife_and_parasite(tmp_path: Path) 
         tmp_path / "swap_clin.tsv",
         [
             ["COI_9823", 60.0, 658, 0.44, 88.0, 580, 320, 320, 0.44, 58.0, 5.0],
-            ["COI_9407", 30.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 28.0, 5.0],
+            ["COI_9402", 30.0, 658, 0.42, 85.0, 560, 180, 180, 0.42, 28.0, 5.0],
         ],
     )
     _, info_clin_swap = profile_metacoxi(
-        "C_SWAP", RunMode.CLINICAL, swap_clin, meta, declared_host_taxid=9407
+        "C_SWAP", RunMode.CLINICAL, swap_clin, meta, declared_host_taxid=9402
     )
     assert info_clin_swap["host_coi_concordant"] is False
     assert "HOST_COI_MISMATCH" in info_clin_swap["qc_flags"]
@@ -316,11 +316,11 @@ def test_metacoxi_clinical_swap_vs_pooled_wildlife_and_parasite(tmp_path: Path) 
         tmp_path / "swap_wild.tsv",
         [
             ["COI_9823", 150.0, 658, 0.44, 88.0, 580, 450, 440, 0.44, 148.0, 10.0],
-            ["COI_9407", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
+            ["COI_9402", 13.0, 658, 0.42, 70.0, 450, 40, 38, 0.42, 12.0, 2.0],
         ],
     )
     _, info_wild_swap = profile_metacoxi(
-        "W_SWAP", RunMode.WILDLIFE, swap_wild, meta, declared_host_taxid=9407
+        "W_SWAP", RunMode.WILDLIFE, swap_wild, meta, declared_host_taxid=9402
     )
     assert info_wild_swap["host_coi_concordant"] is False
     assert "HOST_COI_MISMATCH" in info_wild_swap["qc_flags"]
@@ -386,7 +386,7 @@ def test_sex_check_xy_zw_low_depth_unsupported_and_rna_advisory(tmp_path: Path) 
 
     # Unsupported host
     bat = HostSpec(
-        host_taxid=9407,
+        host_taxid=9402,
         assembly="ASM32557v1",
         accession="GCF_000325575.1",
         hostile_masked_bowtie2_prefix="/db/bat",
@@ -794,9 +794,9 @@ def test_read_len_zero_and_phix_description_matching() -> None:
 def test_metacoxi_merged_synonym_collapse_and_unique_order(tmp_path: Path) -> None:
     taxdump = tmp_path / "taxdump"
     taxdump.mkdir()
-    (taxdump / "merged.dmp").write_text("999001\t|\t9407\t|\n", encoding="utf-8")
+    (taxdump / "merged.dmp").write_text("999001\t|\t9402\t|\n", encoding="utf-8")
     (taxdump / "names.dmp").write_text(
-        "9407\t|\tPteropus alecto\t|\t\t|\tscientific name\t|\n",
+        "9402\t|\tPteropus alecto\t|\t\t|\tscientific name\t|\n",
         encoding="utf-8",
     )
 
@@ -806,7 +806,7 @@ def test_metacoxi_merged_synonym_collapse_and_unique_order(tmp_path: Path) -> No
         [
             {"Accession": "COI_SYN", "Species": "Pteropus gouldii", "Species_Taxid": 999001},
             {"Accession": "COI_SYN", "Species": "Wrong duplicate", "Species_Taxid": 999999},
-            {"Accession": "COI_CAN", "Species": "Pteropus alecto", "Species_Taxid": 9407},
+            {"Accession": "COI_CAN", "Species": "Pteropus alecto", "Species_Taxid": 9402},
         ],
     )
     pileup = _write_pileup(
@@ -821,11 +821,11 @@ def test_metacoxi_merged_synonym_collapse_and_unique_order(tmp_path: Path) -> No
         RunMode.WILDLIFE,
         pileup,
         meta,
-        declared_host_taxid=9407,
+        declared_host_taxid=9402,
         taxdump_dir=taxdump,
     )
     assert df.height == 1
-    assert df["species_taxid"].to_list() == [9407]
+    assert df["species_taxid"].to_list() == [9402]
     assert df["species_name"].to_list() == ["Pteropus alecto"]
     assert df["n_accessions"].to_list() == [2]
     assert df["total_reads"].to_list() == [280]
@@ -915,3 +915,83 @@ def test_rrna_stats_negative_metrics_raise_schema_validation_error(tmp_path: Pat
     neg_dna.write_text(json.dumps({"post_complexity_pairs": -100}), encoding="utf-8")
     with pytest.raises(SchemaValidationError, match="Negative value"):
         evaluate_read_retention("S_NEG4", RunMode.CLINICAL, InputType.DNA, rrna_stats=neg_dna)
+
+
+def test_metacoxi_m1a_streaming_ragged_latin1_null_taxid_and_pipe_names(tmp_path: Path) -> None:
+    """M1a: 5-col MetaCOXI streaming tolerates ragged 37-col rows, Latin-1, null TaxIDs, and '|' in names.dmp."""
+    taxdump = tmp_path / "taxdump"
+    taxdump.mkdir()
+    (taxdump / "merged.dmp").write_text("999001\t|\t9402\t|\n", encoding="utf-8")
+    (taxdump / "names.dmp").write_text(
+        "9402\t|\tPteropus alecto | Black flying fox\t|\t\t|\tScientific Name\t|\n",
+        encoding="utf-8",
+    )
+
+    # Include non-target rows with Latin-1 + 37 ragged columns + null Species_Taxid
+    cols = [
+        "Accession",
+        "Sequence_Length",
+        "Kingdom",
+        "Kingdom_Taxid",
+        "Phylum",
+        "Phylum_Taxid",
+        "Class",
+        "Class_Taxid",
+        "Order",
+        "Order_Taxid",
+        "Family",
+        "Family_Taxid",
+        "Genus",
+        "Genus_Taxid",
+        "Species",
+        "Species_Taxid",
+        "MitochondrialGeneticCode",
+        "host",
+        "country_address",
+    ]
+    header = "\t".join(cols)
+    nontarget = (
+        "COI_IGNORED\t\tMetazoa\t33208\tChordata\t7711\tMammalia\t40674\tPrimates\t9443\t"
+        "Hominidae\t9604\tHomo\t9605\tHomo sapiens\t\t\tHomo sapiens\tCaf\xe9" + ("\textra" * 18)
+    )
+    target = (
+        "COI_BAT\t658\tMetazoa\t33208\tChordata\t7711\tMammalia\t40674\tChiroptera\t9397\t"
+        "Pteropodidae\t9400\tPteropus\t9401\tPteropus alecto\t999001\t2\tPteropus alecto\tAus"
+    )
+    target_null_tid = (
+        "COI_NOTID\t\tMetazoa\t33208\tChordata\t7711\tMammalia\t40674\tChiroptera\t9397\t"
+        "Pteropodidae\t9400\tPteropus\t9401\tPteropus alecto\t\t\tPteropus alecto\tAus"
+    )
+    meta = tmp_path / "MetaCOXI_Taxonomy_Metadata.tsv"
+    meta.write_bytes(
+        header.encode("utf-8")
+        + b"\n"
+        + nontarget.encode("latin-1")
+        + b"\n"
+        + target.encode("utf-8")
+        + b"\n"
+        + target_null_tid.encode("utf-8")
+        + b"\n"
+    )
+
+    pileup = _write_pileup(
+        tmp_path / "pileup.tsv",
+        [
+            ["COI_BAT", 30.0, 658, 0.42, 85.0, 560, 100, 100, 0.42, 30.0, 2.0],
+            ["COI_NOTID", 10.0, 658, 0.42, 60.0, 400, 20, 20, 0.42, 10.0, 1.0],
+            ["COI_ZERO", 0.0, 658, 0.42, 0.0, 0, 0, 0, 0.42, 0.0, 0.0],
+        ],
+    )
+    df, info = profile_metacoxi(
+        "S_M1A",
+        RunMode.WILDLIFE,
+        pileup,
+        meta,
+        declared_host_taxid=9402,
+        declared_host_name="Pteropus alecto",
+        taxdump_dir=taxdump,
+    )
+    assert info["host_coi_top_taxid"] == 9402
+    assert info["host_coi_top_name"] == "Pteropus alecto | Black flying fox"
+    assert info["host_coi_concordant"] is True
+    assert df.height == 2

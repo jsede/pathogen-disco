@@ -3,6 +3,11 @@ process FASTP_AND_COMPLEXITY {
     label 'process_low'
     label 'container_qc'
 
+    publishDir "${params.outdir}/qc",
+        pattern: "*_fastp.json",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
+
     input:
     tuple val(meta), path(r1), path(r2)
 
@@ -12,6 +17,7 @@ process FASTP_AND_COMPLEXITY {
 
     script:
     def dedup_flag = (meta.input_type == 'dna') ? '--dedup' : ''
+    def bbmap_xmx_mb = Math.max(2048, ((task.memory?.toMega() ?: 4096) * 0.70) as int)
     """
     set -euo pipefail
     fastp \\
@@ -28,6 +34,7 @@ process FASTP_AND_COMPLEXITY {
         --html "${meta.id}_fastp.html"
 
     bbduk.sh \\
+        -Xmx${bbmap_xmx_mb}m \\
         in1="${meta.id}_fastp_R1.fastq.gz" \\
         in2="${meta.id}_fastp_R2.fastq.gz" \\
         out1="${meta.id}_qc_R1.fastq.gz" \\

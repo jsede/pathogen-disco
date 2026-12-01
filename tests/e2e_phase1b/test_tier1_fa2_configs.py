@@ -48,9 +48,10 @@ def test_t1_fa2_01_workflow_code_has_zero_gadi_infra_literals() -> None:
 
 
 def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path) -> None:
-    """T1-FA2-02: conf/base.config defines all 8 resource labels, diamond 300.GB jobfs, and 6 containers."""
+    """T1-FA2-02: conf/base.config defines all 9 resource labels, right-sized tiers, and 6 containers."""
     cfg = run_nextflow_config_json(profile=None, tmp_path=tmp_path)
     process_cfg = cfg.get("process", {})
+    params_cfg = cfg.get("params", {})
     assert isinstance(process_cfg, dict)
 
     for label in EXPECTED_PROCESS_LABELS:
@@ -58,11 +59,24 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
         assert key in process_cfg, f"Missing process selector '{key}' in resolved Nextflow config"
 
     diamond_cfg = process_cfg["withLabel:process_diamond_chunk"]
+    assert diamond_cfg.get("cpus") == 28
     ext_cfg = diamond_cfg.get("ext", {}) if isinstance(diamond_cfg, dict) else {}
     jobfs_gb = parse_nf_memory_gb(ext_cfg.get("jobfs"))
-    assert jobfs_gb is not None and abs(jobfs_gb - 300.0) < 1e-3, (
-        f"Expected process_diamond_chunk ext.jobfs == 300.GB, got {ext_cfg.get('jobfs')!r}"
+    assert jobfs_gb is not None and abs(jobfs_gb - 20.0) < 1e-3, (
+        f"Expected process_diamond_chunk ext.jobfs == 20.GB, got {ext_cfg.get('jobfs')!r}"
     )
+
+    cdd_cfg = process_cfg["withLabel:process_cdd_chunk"]
+    assert cdd_cfg.get("cpus") == 8
+    cdd_mem_gb = parse_nf_memory_gb(cdd_cfg.get("memory"))
+    assert cdd_mem_gb is None or abs(cdd_mem_gb - 12.0) < 1e-3
+    cdd_jobfs_gb = parse_nf_memory_gb((cdd_cfg.get("ext") or {}).get("jobfs"))
+    assert cdd_jobfs_gb is not None and abs(cdd_jobfs_gb - 10.0) < 1e-3
+
+    blast_cfg = process_cfg["withLabel:process_blast_chunk"]
+    assert blast_cfg.get("cpus") == 8
+    assert params_cfg.get("unasm_verify_max_reads") == 5000
+    assert params_cfg.get("unasm_verify_dmnd_fallback") is False
 
     base_config_path = REPO_ROOT / "conf" / "base.config"
     assert base_config_path.exists(), f"Missing {base_config_path}"
@@ -95,10 +109,18 @@ def test_t1_fa2_03_gadi_profile_locked_site_constants(tmp_path: Path) -> None:
 
 
 def test_t1_fa2_04_gadi_executor_cache_scratch_and_no_dup_dash_p(tmp_path: Path) -> None:
-    """T1-FA2-04: Gadi profile sets pbspro, on47 project, lenient cache, $PBS_JOBFS, and no duplicate -P."""
+    """T1-FA2-04: Gadi profile sets pbspro, normalbw, on47, lenient cache, envWhitelist PBS_JOBFS, single trace, and no dup -P."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
+    params_cfg = cfg.get("params", {})
     proc = cfg.get("process", {})
+    exec_cfg = cfg.get("executor", {})
+    sing_cfg = cfg.get("singularity", {})
     env_cfg = cfg.get("env", {})
+
+    assert params_cfg.get("gadi_queue_standard") == "normalbw"
+    assert exec_cfg.get("queueSize") == 200
+    assert exec_cfg.get("submitRateLimit") == "30/1min"
+    assert "PBS_JOBFS" in str(sing_cfg.get("envWhitelist") or "")
 
     assert proc.get("executor") == "pbspro"
     assert proc.get("project") == "on47"
@@ -113,22 +135,24 @@ def test_t1_fa2_04_gadi_executor_cache_scratch_and_no_dup_dash_p(tmp_path: Path)
     gadi_cfg_path = REPO_ROOT / "conf" / "profiles" / "gadi.config"
     assert gadi_cfg_path.exists(), f"Missing {gadi_cfg_path}"
     gadi_text = gadi_cfg_path.read_text(encoding="utf-8")
-    # Verify clusterOptions block itself does not pass -P
-    cluster_match = re.search(
-        r"clusterOptions\s*=\s*(?:\{[^}]*\}|['\"][^'\"]*['\"])",
-        gadi_text,
-        flags=re.DOTALL,
+    assert not re.search(r"^\s*trace\s*\{", gadi_text, flags=re.MULTILINE), (
+        "gadi.config must not duplicate trace {} block (consolidated in nextflow.config)"
     )
-    assert cluster_match is not None, "Expected clusterOptions definition in gadi.config"
-    assert not re.search(r"(?:^|\s)-P(?:\s|$)", cluster_match.group(0)), (
+    assert re.search(r"clusterOptions\s*=", gadi_text), "Expected clusterOptions definition in gadi.config"
+    assert "ncpus=" in gadi_text and "mem=" in gadi_text and "storage=" in gadi_text
+    assert not re.search(r"(?:^|\s)-P(?:\s|$)", cluster_opts_val), (
         "gadi.config clusterOptions must not duplicate `-P` alongside `process.project`"
     )
 
-    for var_name in ("APPTAINER_CACHEDIR", "SINGULARITY_CACHEDIR", "TMPDIR"):
+    for var_name in ("APPTAINER_CACHEDIR", "SINGULARITY_CACHEDIR"):
         val = str(env_cfg.get(var_name) or "")
         assert val, f"Expected env.{var_name} to be configured in Gadi profile"
         assert "$HOME" not in val and not val.startswith("~/"), (
             f"env.{var_name} must not point to $HOME: {val!r}"
+        )
+    for forbidden_tmp in ("APPTAINER_TMPDIR", "SINGULARITY_TMPDIR", "TMPDIR"):
+        assert forbidden_tmp not in env_cfg, (
+            f"env.{forbidden_tmp} must not be set to literal '$PBS_JOBFS' in gadi.config: {env_cfg!r}"
         )
 
 

@@ -42,11 +42,13 @@ process RRNA_DEPLETE_SORTMERNA {
         cp -L "${r2}" "${meta.id}_rrna_R2.fastq.gz"
     fi
 
-    NONRRNA_LINES=\$(pigz -dc "${meta.id}_nonrrna_R1.fastq.gz" | wc -l || echo 0)
-    RRNA_LINES=\$(pigz -dc "${meta.id}_rrna_R1.fastq.gz" | wc -l || echo 0)
+    NONRRNA_LINES=\$(pigz -dc "${meta.id}_nonrrna_R1.fastq.gz" | wc -l)
+    RRNA_LINES=\$(pigz -dc "${meta.id}_rrna_R1.fastq.gz" | wc -l)
     NONRRNA_PAIRS=\$(( NONRRNA_LINES / 4 ))
     RRNA_PAIRS=\$(( RRNA_LINES / 4 ))
-    printf '{"nonrrna_pairs": %s, "rrna_pairs": %s}\\n' "\${NONRRNA_PAIRS}" "\${RRNA_PAIRS}" > "${meta.id}_rrna_deplete_counts.json"
+    POST_PAIRS=\$(( NONRRNA_PAIRS + RRNA_PAIRS ))
+    TOTAL_PCT=\$(awk -v r="\${RRNA_PAIRS}" -v p="\${POST_PAIRS}" 'BEGIN { if (p > 0) printf "%.2f", (r / p) * 100.0; else print "0.0" }')
+    printf '{"post_complexity_pairs": %s, "nonrrna_pairs": %s, "rrna_pairs": %s, "rrna_total_pct": %s}\\n' "\${POST_PAIRS}" "\${NONRRNA_PAIRS}" "\${RRNA_PAIRS}" "\${TOTAL_PCT}" > "${meta.id}_rrna_deplete_counts.json"
     """
 
     stub:
@@ -58,9 +60,9 @@ process RRNA_DEPLETE_SORTMERNA {
     cp -L "${r1}" "${meta.id}_rrna_R1.fastq.gz"
     cp -L "${r2}" "${meta.id}_rrna_R2.fastq.gz"
     if [ ${is_ntc} -eq 1 ]; then
-        printf '{"nonrrna_pairs": 30, "rrna_pairs": 10}\\n' > "${meta.id}_rrna_deplete_counts.json"
+        printf '{"post_complexity_pairs": 40, "nonrrna_pairs": 30, "rrna_pairs": 10, "rrna_total_pct": 25.0}\\n' > "${meta.id}_rrna_deplete_counts.json"
     else
-        printf '{"nonrrna_pairs": 3800, "rrna_pairs": 800}\\n' > "${meta.id}_rrna_deplete_counts.json"
+        printf '{"post_complexity_pairs": 4600, "nonrrna_pairs": 3800, "rrna_pairs": 800, "rrna_total_pct": 17.39}\\n' > "${meta.id}_rrna_deplete_counts.json"
     fi
     """
 }

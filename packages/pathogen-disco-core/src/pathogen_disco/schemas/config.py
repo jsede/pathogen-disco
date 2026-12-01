@@ -101,7 +101,9 @@ class SampleContext(BaseModel):
     is_positive_control: bool = False
     input_dna_rna_ng_ul: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     raw_read_pairs: int = Field(ge=0)
+    post_fastp_read_pairs: int | None = Field(default=None, ge=0)
     nonhost_read_pairs: int = Field(ge=0)
+    skipped_optional_dbs: list[str] = Field(default_factory=list)
     sequencing_platform: str = Field(default="illumina", min_length=1)
     read_layout: ReadLayout = ReadLayout.PAIRED_END
 
@@ -160,6 +162,7 @@ class RunConfig(BaseModel):
     univec_min_pident: float = 90.0
     univec_min_aln_len: int = 60
     synthetic_top_band_frac: float = 0.90
+    synthetic_natural_protect_frac: float = 0.95
     host_repeat_min_pident: float = 85.0
     spikein_min_pident: float = 95.0
 
@@ -234,7 +237,8 @@ class RunConfig(BaseModel):
     rrna_host_fail_pct: float = 75.0
     rrna_other_audit_pct: float = 10.0
     min_effective_nonrrna_clinical: int = 1_000_000
-    min_effective_nonrrna_wildlife: int = 500_000
+    min_effective_nonrrna_wildlife_warn: int = 250_000
+    min_effective_nonrrna_wildlife_fail: int = 100_000
 
     # MetaCOXI
     metacoxi_min_reads: int = 10
@@ -258,6 +262,7 @@ class RunConfig(BaseModel):
     orf_min_aa_len: int = 30
     orf_overlap_dedup_frac: float = 0.50
     eve_min_internal_stops: int = 2
+    eve_prf_exempt_max_stops: int = 3
     eve_host_flank_max_bp: int = 500
     eve_diploid_ratio_min: float = 0.5
     eve_diploid_ratio_max: float = 2.0
@@ -296,7 +301,27 @@ class RunConfig(BaseModel):
                 f"Expected 0 <= rrna_warn_pct ({self.rrna_warn_pct}) <= "
                 f"rrna_fail_pct ({self.rrna_fail_pct}) <= 100.0"
             )
+        if not (0.0 < self.synthetic_natural_protect_frac <= 1.0):
+            raise ValueError(
+                "Expected 0 < synthetic_natural_protect_frac "
+                f"({self.synthetic_natural_protect_frac}) <= 1.0"
+            )
+        if not (
+            0
+            <= self.min_effective_nonrrna_wildlife_fail
+            <= self.min_effective_nonrrna_wildlife_warn
+        ):
+            raise ValueError(
+                "Expected 0 <= min_effective_nonrrna_wildlife_fail "
+                f"({self.min_effective_nonrrna_wildlife_fail}) <= "
+                f"min_effective_nonrrna_wildlife_warn ({self.min_effective_nonrrna_wildlife_warn})"
+            )
         return self
+
+    @property
+    def min_effective_nonrrna_wildlife(self) -> int:
+        """Backward-compatible alias for wildlife non-rRNA warning threshold."""
+        return self.min_effective_nonrrna_wildlife_warn
 
 
 class BatchManifestRow(BaseModel):

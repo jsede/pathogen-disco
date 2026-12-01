@@ -141,6 +141,8 @@ class ModalityPlacement:
     draft_gca_only: bool = False
     strong_nt: bool = False
     n_distinct_orfs: int = 0
+    top_accession: str | None = None
+    top_title: str | None = None
 
 
 def parse_and_canonicalize_staxids(raw: object) -> tuple[str, tuple[int, ...]]:
@@ -431,16 +433,54 @@ def _is_natural_bacterial_plasmid(hit: MergedHit, taxdump: TaxDumpIndex) -> bool
         return False
     if VECTOR_TITLE_RE.search(hit.stitle):
         return False
-    if any(t in SYNTHETIC_TAXIDS or t == 12908 for t in hit.parsed_taxids):
-        return False
+    resolved_tids: list[int] = []
     for raw_tid in hit.parsed_taxids:
         res_tid, _ = resolve_taxid(raw_tid, taxdump)
-        if (
-            res_tid is not None
-            and classify_kingdom_group(res_tid, taxdump) == KingdomGroup.BACTERIA
-        ):
-            return True
-    return False
+        if res_tid is not None:
+            resolved_tids.append(res_tid)
+    if any(t in SYNTHETIC_TAXIDS or t == 12908 for t in (*hit.parsed_taxids, *resolved_tids)):
+        return False
+    return any(
+        classify_kingdom_group(res_tid, taxdump) == KingdomGroup.BACTERIA
+        for res_tid in resolved_tids
+    )
+
+
+def _is_synthetic_or_vector_hit(hit: MergedHit, taxdump: TaxDumpIndex) -> bool:
+    resolved_tids: list[int] = []
+    for raw_tid in hit.parsed_taxids:
+        res_tid, _ = resolve_taxid(raw_tid, taxdump)
+        if res_tid is not None:
+            resolved_tids.append(res_tid)
+    all_tids = (*hit.parsed_taxids, *resolved_tids)
+    has_syn_taxid = any(t in SYNTHETIC_TAXIDS for t in all_tids)
+    has_unclassified_vector = 12908 in all_tids and VECTOR_TITLE_RE.search(hit.stitle) is not None
+    has_vector_title = VECTOR_TITLE_RE.search(
+        hit.stitle
+    ) is not None and not _is_natural_bacterial_plasmid(hit, taxdump)
+    return has_syn_taxid or has_unclassified_vector or has_vector_title
+
+
+def _resolve_vector_hit_taxid(
+    vector_hit: MergedHit | None,
+    taxdump: TaxDumpIndex,
+) -> tuple[int | None, str]:
+    vec_tid: int | None = None
+    if vector_hit is not None:
+        for t in vector_hit.parsed_taxids:
+            if t in SYNTHETIC_TAXIDS:
+                vec_tid = t
+                break
+            res_t, _ = resolve_taxid(t, taxdump)
+            if res_t is not None and res_t in SYNTHETIC_TAXIDS:
+                vec_tid = res_t
+                break
+        if vec_tid is None and vector_hit.parsed_taxids:
+            vec_tid, _ = resolve_taxid(vector_hit.parsed_taxids[0], taxdump)
+    if vec_tid is None and 32630 in taxdump.nodes:
+        vec_tid = 32630
+    vec_name = name_of(vec_tid, taxdump) if vec_tid is not None else "synthetic construct"
+    return (vec_tid, vec_name)
 
 
 def check_pre_quarantine(
@@ -470,41 +510,46 @@ def check_pre_quarantine(
     nt_hits = [h for h in contig_hits if h.modality == "nt"]
     nr_hits = [h for h in contig_hits if h.modality == "nr"]
     other_hits = [h for h in contig_hits if h.modality not in {"nt", "nr"}]
-    b_max_nt = max((h.S_nr for h in nt_hits), default=0.0)
-    b_max_nr = max((h.S_nr for h in nr_hits), default=0.0)
-    b_max_other = max((h.S_nr for h in other_hits), default=0.0)
-    top_band = [
-        *[h for h in nt_hits if h.S_nr >= config.synthetic_top_band_frac * b_max_nt],
-        *[h for h in nr_hits if h.S_nr >= config.synthetic_top_band_frac * b_max_nr],
-        *[h for h in other_hits if h.S_nr >= config.synthetic_top_band_frac * b_max_other],
-    ]
-    top_band.sort(key=hit_sort_key)
+    active_hits = nt_hits if nt_hits else (nr_hits if nr_hits else other_hits)
 
-    vector_hit: MergedHit | None = None
-    for hit in top_band:
-        has_syn_taxid = any(t in SYNTHETIC_TAXIDS for t in hit.parsed_taxids)
-        has_unclassified_vector = (
-            12908 in hit.parsed_taxids and VECTOR_TITLE_RE.search(hit.stitle) is not None
-        )
-        has_vector_title = VECTOR_TITLE_RE.search(
-            hit.stitle
-        ) is not None and not _is_natural_bacterial_plasmid(hit, taxdump)
-        if has_syn_taxid or has_unclassified_vector or has_vector_title:
-            vector_hit = hit
-            break
+    if has_univec_hit:
+        univec_vec_hit: MergedHit | None = None
+        if active_hits:
+            b_max_active = max(h.S_nr for h in active_hits)
+            active_top = sorted(
+                (h for h in active_hits if h.S_nr >= config.synthetic_top_band_frac * b_max_active),
+                key=hit_sort_key,
+            )
+            univec_vec_hit = next(
+                (h for h in active_top if _is_synthetic_or_vector_hit(h, taxdump)),
+                None,
+            )
+        vec_tid, vec_name = _resolve_vector_hit_taxid(univec_vec_hit, taxdump)
+        return ("vector", vec_tid, vec_name)
 
-    if has_univec_hit or vector_hit is not None:
-        vec_tid: int | None = None
-        if vector_hit is not None:
-            for t in vector_hit.parsed_taxids:
-                if t in SYNTHETIC_TAXIDS:
-                    vec_tid = t
-                    break
-            if vec_tid is None and vector_hit.parsed_taxids:
-                vec_tid, _ = resolve_taxid(vector_hit.parsed_taxids[0], taxdump)
-        if vec_tid is None and 32630 in taxdump.nodes:
-            vec_tid = 32630
-        vec_name = name_of(vec_tid, taxdump) if vec_tid is not None else "synthetic construct"
+    if not active_hits:
+        return (None, None, None)
+
+    b_max = max(h.S_nr for h in active_hits)
+    has_natural_protect = any(
+        bool(h.parsed_taxids)
+        and not _is_synthetic_or_vector_hit(h, taxdump)
+        and h.S_nr >= config.synthetic_natural_protect_frac * b_max
+        for h in active_hits
+    )
+    if has_natural_protect:
+        return (None, None, None)
+
+    top_band = sorted(
+        (h for h in active_hits if h.S_nr >= config.synthetic_top_band_frac * b_max),
+        key=hit_sort_key,
+    )
+    vector_hit = next(
+        (h for h in top_band if _is_synthetic_or_vector_hit(h, taxdump)),
+        None,
+    )
+    if vector_hit is not None:
+        vec_tid, vec_name = _resolve_vector_hit_taxid(vector_hit, taxdump)
         return ("vector", vec_tid, vec_name)
 
     return (None, None, None)
@@ -649,6 +694,8 @@ def place_modality_hits(
                 unresolved_top_weight=unresolved_weight,
                 total_weight=total_w,
                 n_distinct_orfs=len(by_orf),
+                top_accession=rep_hit.sseqid,
+                top_title=rep_hit.stitle,
             )
 
         best_node, best_support, competing = _select_lca_node(
@@ -700,6 +747,8 @@ def place_modality_hits(
                 species_best_bitscore=orf_species_best_bits,
                 h_near_species_phyla=orf_species_phyla,
                 n_distinct_orfs=len(by_orf),
+                top_accession=rep_hit.sseqid,
+                top_title=rep_hit.stitle,
             )
 
         res_status = (
@@ -734,6 +783,8 @@ def place_modality_hits(
             species_best_bitscore=orf_species_best_bits,
             h_near_species_phyla=orf_species_phyla,
             n_distinct_orfs=len(by_orf),
+            top_accession=rep_hit.sseqid,
+            top_title=rep_hit.stitle,
         )
 
     # Single-query / contig-level placement
@@ -854,6 +905,8 @@ def place_modality_hits(
             unresolved_top_weight=unresolved_top_weight,
             total_weight=total_weight,
             n_distinct_orfs=1 if modality == "nr" else 0,
+            top_accession=rep_hit.sseqid,
+            top_title=rep_hit.stitle,
         )
 
     best_node, best_support, competing = _select_lca_node(
@@ -905,6 +958,8 @@ def place_modality_hits(
             species_best_bitscore=species_best_bits,
             h_near_species_phyla=h_near_phyla,
             n_distinct_orfs=1 if modality == "nr" else 0,
+            top_accession=rep_hit.sseqid,
+            top_title=rep_hit.stitle,
         )
 
     has_gca = any(_is_draft_gca_accession(h.sseqid) for h in h_near)
@@ -947,6 +1002,8 @@ def place_modality_hits(
         draft_gca_only=draft_gca_only,
         strong_nt=strong_nt,
         n_distinct_orfs=1 if modality == "nr" else 0,
+        top_accession=rep_hit.sseqid,
+        top_title=rep_hit.stitle,
     )
 
 
@@ -1211,6 +1268,8 @@ def score_and_place_hits(
                             dict.fromkeys([*p_nt.decision_trace, *p_nr.decision_trace])
                         ),
                         n_distinct_orfs=p_nr.n_distinct_orfs,
+                        top_accession=p_nt.top_accession or p_nr.top_accession,
+                        top_title=p_nt.top_title or p_nr.top_title,
                     )
 
         basis = (

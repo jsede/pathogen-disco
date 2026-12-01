@@ -70,7 +70,7 @@ def _resolve_path_str(raw: str, candidates: list[Path]) -> str:
 
 
 def _extract_site_root_from_manifest(manifest_path: Path) -> str:
-    text = manifest_path.read_text(encoding="utf-8")
+    text = manifest_path.read_text(encoding="utf-8-sig")
     if yaml is not None:
         loaded = yaml.safe_load(text)
         if isinstance(loaded, dict):
@@ -90,7 +90,7 @@ def _extract_site_root_from_manifest(manifest_path: Path) -> str:
 
 
 def _load_hosts_from_manifest(manifest_path: Path) -> dict[str, dict[str, Any]]:
-    text = manifest_path.read_text(encoding="utf-8")
+    text = manifest_path.read_text(encoding="utf-8-sig")
     loaded: Any = None
     if yaml is not None:
         loaded = yaml.safe_load(text)
@@ -169,6 +169,9 @@ def _resolve_canonical_host(
     if cleaned_name:
         return cleaned_name
 
+    if declared_host_taxid is not None:
+        return ""
+
     cleaned_default = default_host.strip()
     if cleaned_default:
         if cleaned_default in hosts_map:
@@ -212,7 +215,7 @@ def main() -> None:
     hosts_map = _load_hosts_from_manifest(manifest_path)
 
     delimiter = "\t" if samplesheet_path.suffix.lower() == ".tsv" else ","
-    with samplesheet_path.open("r", encoding="utf-8", newline="") as fh:
+    with samplesheet_path.open("r", encoding="utf-8-sig", newline="") as fh:
         reader = csv.DictReader(fh, delimiter=delimiter)
         fieldnames = [f.strip() for f in (reader.fieldnames or []) if f is not None]
         rows: list[dict[str, str]] = []

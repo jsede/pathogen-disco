@@ -1139,7 +1139,7 @@ def test_t4_07_clinical_rna_multi_hsp_chimera_detection_and_split(tmp_path: Path
 
     rep_json = json.loads(_find_report_json(rep_dir, "S_CHIM").read_text(encoding="utf-8"))
     all_calls = rep_json.get("calls", []) + rep_json.get("quarantined_calls", [])
-    flu_calls = [c for c in all_calls if c["taxid"] == 11320]
+    flu_calls = [c for c in all_calls if c.get("taxid") == 11320]
     assert flu_calls
     assert all(c["confidence_tier"] != "high_confidence" for c in flu_calls)
     assert any(c["call_tier"] in ("QUARANTINED_CHIMERA", "SPLIT_LOW_CONFIDENCE") for c in flu_calls)

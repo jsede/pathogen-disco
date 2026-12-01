@@ -10,6 +10,17 @@ include { UNIVEC_SCREEN       } from '../../modules/local/univec_screen'
 include { REPEAT_SCREEN       } from '../../modules/local/repeat_screen'
 include { RDNA_TAG            } from '../../modules/local/rdna_tag'
 
+def hasOptionalDbScatter(Map mmap, List<String> dbKeys, List<String> locFields) {
+    def dbs = (mmap?.databases instanceof Map) ? mmap.databases : [:]
+    return dbKeys.any { k ->
+        def entry = dbs[k]
+        (entry instanceof Map) && (
+            locFields.any { f -> entry[f] != null && entry[f].toString().trim() != '' } ||
+            (entry.refs instanceof Collection && entry.refs.any { r -> r != null && r.toString().trim() != '' })
+        )
+    }
+}
+
 workflow SCATTER_ALIGN {
     take:
     ch_has_contigs        // tuple(val(meta), path(contigs_fa), val(n_contigs))
@@ -52,37 +63,60 @@ workflow SCATTER_ALIGN {
         .map { gkey, tools, metas, files ->
             def sample_meta = metas[0]
             def blastn_list = []
-            def diamond_list = []
+            def diamond_blastp_list = []
+            def diamond_blastx_list = []
             def cdd_list = []
             [tools, files].transpose().each { tool, f ->
                 if (tool == 'blastn') {
                     blastn_list << f
-                } else if (tool == 'diamond_blastp' || tool == 'diamond_blastx') {
-                    diamond_list << f
+                } else if (tool == 'diamond_blastp') {
+                    diamond_blastp_list << f
+                } else if (tool == 'diamond_blastx') {
+                    diamond_blastx_list << f
                 } else if (tool == 'cdd') {
                     cdd_list << f
                 }
             }
-            tuple(sample_meta, blastn_list, diamond_list, cdd_list)
+            tuple(sample_meta, blastn_list, diamond_blastp_list, diamond_blastx_list, cdd_list)
         }
 
-    AMRFINDER(ch_contigs_only, ch_manifest_sha, ch_manifest_map)
-    UNIVEC_SCREEN(ch_contigs_only, ch_manifest_sha, ch_manifest_map)
-    REPEAT_SCREEN(ch_contigs_only, ch_manifest_sha, ch_manifest_map)
-
-    def ch_rdna_branched = ch_contigs_only
-        .branch { meta, fa ->
-            dna: meta.input_type == 'dna'
-            rna: true
+    def ch_amr_branched = ch_contigs_only
+        .combine(ch_manifest_map)
+        .branch { meta, fa, mmap ->
+            run : hasOptionalDbScatter((mmap ?: [:]) as Map, ['amrfinder'], ['path'])
+            skip: true
         }
-    RDNA_TAG(ch_rdna_branched.dna, ch_manifest_sha, ch_manifest_map)
+    AMRFINDER(ch_amr_branched.run.map { meta, fa, mmap -> tuple(meta, fa) }, ch_manifest_sha, ch_manifest_map)
+    def ch_amr_all = AMRFINDER.out.tsv
+        .mix(ch_amr_branched.skip.map { meta, fa, mmap -> tuple(meta, []) })
+
+    def ch_univec_branched = ch_contigs_only
+        .combine(ch_manifest_map)
+        .branch { meta, fa, mmap ->
+            run : hasOptionalDbScatter((mmap ?: [:]) as Map, ['univec'], ['fasta_prefix', 'bowtie2_prefix', 'path', 'db_prefix'])
+            skip: true
+        }
+    UNIVEC_SCREEN(ch_univec_branched.run.map { meta, fa, mmap -> tuple(meta, fa) }, ch_manifest_sha, ch_manifest_map)
+    def ch_univec_all = UNIVEC_SCREEN.out.tsv
+        .mix(ch_univec_branched.skip.map { meta, fa, mmap -> tuple(meta, []) })
+
+    def ch_repeat_branched = ch_contigs_only
+        .combine(ch_manifest_map)
+        .branch { meta, fa, mmap ->
+            run : hasOptionalDbScatter((mmap ?: [:]) as Map, ['dfam_repeats', 'repeat_screen'], ['dfam_host_repeats_fasta', 'host_class_proteins_dmnd', 'path'])
+            skip: true
+        }
+    REPEAT_SCREEN(ch_repeat_branched.run.map { meta, fa, mmap -> tuple(meta, fa) }, ch_manifest_sha, ch_manifest_map)
+    def ch_repeat_all = REPEAT_SCREEN.out.tsv
+        .mix(ch_repeat_branched.skip.map { meta, fa, mmap -> tuple(meta, []) })
+
+    RDNA_TAG(ch_contigs_only, ch_manifest_sha, ch_manifest_map)
     def ch_rdna_all = RDNA_TAG.out.tsv
-        .mix(ch_rdna_branched.rna.map { meta, fa -> tuple(meta, []) })
 
     def ch_aligned_bundle = ch_gathered
-        .join(AMRFINDER.out.tsv, by: 0)
-        .join(UNIVEC_SCREEN.out.tsv, by: 0)
-        .join(REPEAT_SCREEN.out.tsv, by: 0)
+        .join(ch_amr_all, by: 0)
+        .join(ch_univec_all, by: 0)
+        .join(ch_repeat_all, by: 0)
         .join(ch_rdna_all, by: 0)
 
     emit:

@@ -3,6 +3,11 @@ process KRAKEN2_RRNA {
     label 'process_medium'
     label 'container_kmer'
 
+    publishDir "${params.outdir}/qc",
+        pattern: "*_rrna_stats.json",
+        mode: 'copy',
+        enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
+
     input:
     tuple val(meta), path(rrna_r1), path(rrna_r2), path(counts_json)
     val manifest_sha256
@@ -12,11 +17,17 @@ process KRAKEN2_RRNA {
     tuple val(meta), path("${meta.id}_rrna_stats.json"), emit: rrna_stats
 
     script:
-    def silva_db = manifest_map?.databases?.kraken2_silva?.path ?: ''
+    def silva_db = manifest_map?.databases?.kraken2_silva?.path ?: (manifest_map?.databases?.kraken2_rrna?.path ?: '')
     """
     set -euo pipefail
-    NONRRNA_PAIRS=\$(gawk -F'[:,}]' '{for(i=1;i<=NF;i++) if(\$i ~ /nonrrna_pairs/) print \$(i+1)+0}' "${counts_json}" | head -n1)
-    RRNA_PAIRS=\$(gawk -F'[:,}]' '{for(i=1;i<=NF;i++) if(\$i ~ /rrna_pairs/) print \$(i+1)+0}' "${counts_json}" | head -n1)
+    NONRRNA_PAIRS=\$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+print(int(d.get("nonrrna_pairs") or 0))' "${counts_json}")
+    RRNA_PAIRS=\$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+print(int(d.get("rrna_pairs") or 0))' "${counts_json}")
     POST_PAIRS=\$(( NONRRNA_PAIRS + RRNA_PAIRS ))
 
     HOST_PCT=0.0
