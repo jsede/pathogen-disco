@@ -995,3 +995,156 @@ def test_metacoxi_m1a_streaming_ragged_latin1_null_taxid_and_pipe_names(tmp_path
     assert info["host_coi_top_name"] == "Pteropus alecto | Black flying fox"
     assert info["host_coi_concordant"] is True
     assert df.height == 2
+
+
+def test_metacoxi_bold_na_sentinels_rank_fallback_and_all_na_skip(tmp_path: Path) -> None:
+    """R3 hotfix: BOLD 'NA'/missing sentinels in Species_Taxid & *_Taxid fall back cleanly or skip all-NA rows."""
+    from pathogen_disco.schemas.evidence import read_metacoxi_metadata
+
+    meta = _write_metacoxi_meta(
+        tmp_path / "MetaCOXI_Taxonomy_Metadata.tsv",
+        [
+            # Exact real Gadi BOLD row: Species_Taxid='NA', valid Genus_Taxid=695667
+            {
+                "Accession": "MHMYT216-13.COI-5P",
+                "Sequence_Length": "NA",
+                "Kingdom": "Metazoa",
+                "Kingdom_Taxid": "33208",
+                "Phylum": "Arthropoda",
+                "Phylum_Taxid": "6656",
+                "Class": "Insecta",
+                "Class_Taxid": "50557",
+                "Order": "Diptera",
+                "Order_Taxid": "7147",
+                "Family": "Mycetophilidae",
+                "Family_Taxid": "29032",
+                "Genus": "Itomia",
+                "Genus_Taxid": "695667",
+                "Species": "Itomia opisthographa",
+                "Species_Taxid": "NA",
+                "MitochondrialGeneticCode": "N/A",
+                "host": "-",
+            },
+            # Higher-rank cascade: Species/Genus/Family all sentinels -> falls back to Order_Taxid=9443
+            {
+                "Accession": "BOLD_ORDER_FALLBACK",
+                "Sequence_Length": "null",
+                "Kingdom": "Metazoa",
+                "Kingdom_Taxid": "33208",
+                "Phylum": "Chordata",
+                "Phylum_Taxid": "7711",
+                "Class": "Mammalia",
+                "Class_Taxid": "40674",
+                "Order": "Primates",
+                "Order_Taxid": "9443",
+                "Family": "NA",
+                "Family_Taxid": "NaN",
+                "Genus": "None",
+                "Genus_Taxid": "none",
+                "Species": "-",
+                "Species_Taxid": "n/a",
+                "MitochondrialGeneticCode": "-",
+                "host": "NA",
+            },
+            # All rank *_Taxid columns are missing-value sentinels -> cleanly skipped
+            {
+                "Accession": "BOLD_ALL_NA",
+                "Sequence_Length": "NA",
+                "Kingdom": "NA",
+                "Kingdom_Taxid": "NA",
+                "Phylum": "N/A",
+                "Phylum_Taxid": "N/A",
+                "Class": "None",
+                "Class_Taxid": "NaN",
+                "Order": "null",
+                "Order_Taxid": "None",
+                "Family": "-",
+                "Family_Taxid": "null",
+                "Genus": "",
+                "Genus_Taxid": "-",
+                "Species": "NA",
+                "Species_Taxid": "NA",
+                "MitochondrialGeneticCode": "NA",
+                "host": "NA",
+            },
+        ],
+    )
+
+    # 1. read_metacoxi_metadata parses all NA sentinels cleanly as None
+    mdf = read_metacoxi_metadata(meta)
+    assert mdf.height == 3
+    by_acc = {r["Accession"]: r for r in mdf.to_dicts()}
+    assert by_acc["MHMYT216-13.COI-5P"]["Species_Taxid"] is None
+    assert by_acc["MHMYT216-13.COI-5P"]["Genus_Taxid"] == 695667
+    assert by_acc["MHMYT216-13.COI-5P"]["Sequence_Length"] is None
+    assert by_acc["MHMYT216-13.COI-5P"]["MitochondrialGeneticCode"] is None
+    assert by_acc["BOLD_ORDER_FALLBACK"]["Species_Taxid"] is None
+    assert by_acc["BOLD_ORDER_FALLBACK"]["Genus_Taxid"] is None
+    assert by_acc["BOLD_ORDER_FALLBACK"]["Family_Taxid"] is None
+    assert by_acc["BOLD_ORDER_FALLBACK"]["Order_Taxid"] == 9443
+    for col in (
+        "Species_Taxid",
+        "Genus_Taxid",
+        "Family_Taxid",
+        "Order_Taxid",
+        "Class_Taxid",
+        "Phylum_Taxid",
+        "Kingdom_Taxid",
+    ):
+        assert by_acc["BOLD_ALL_NA"][col] is None
+
+    # 2. profile_metacoxi falls back to Genus_Taxid=695667 / Order_Taxid=9443 and skips BOLD_ALL_NA
+    pileup_mixed = _write_pileup(
+        tmp_path / "pileup_mixed.tsv",
+        [
+            ["MHMYT216-13.COI-5P", 25.0, 658, 0.38, 80.0, 520, 60, 60, 0.38, 25.0, 2.0],
+            ["BOLD_ORDER_FALLBACK", 12.0, 658, 0.41, 60.0, 400, 30, 30, 0.41, 12.0, 1.0],
+            ["BOLD_ALL_NA", 10.0, 658, 0.40, 55.0, 360, 20, 20, 0.40, 10.0, 1.0],
+        ],
+    )
+    df_mixed, info_mixed = profile_metacoxi(
+        "ICU075_1_RNA",
+        RunMode.CLINICAL,
+        pileup_mixed,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert df_mixed.height == 2
+    by_name = {r["species_name"]: r for r in df_mixed.to_dicts()}
+    assert by_name["Itomia opisthographa"]["species_taxid"] == 695667
+    assert by_name["Itomia opisthographa"]["is_parasite_or_vector"] is True
+    assert by_name["Primates"]["species_taxid"] == 9443
+    assert "BOLD_ALL_NA" not in info_mixed["species_table"]
+
+    # 3. Pileup matching ONLY an all-'NA' taxid row cleanly returns empty COI_NO_SIGNAL without crashing
+    pileup_only_na = _write_pileup(
+        tmp_path / "pileup_only_na.tsv",
+        [
+            ["BOLD_ALL_NA", 10.0, 658, 0.40, 55.0, 360, 20, 20, 0.40, 10.0, 1.0],
+        ],
+    )
+    df_na, info_na = profile_metacoxi(
+        "Blank_1_DNA",
+        RunMode.CLINICAL,
+        pileup_only_na,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert df_na.height == 0
+    assert info_na["coi_status"] == "COI_NO_SIGNAL"
+    assert info_na["host_coi_top_taxid"] is None
+    assert info_na["species_table"] == {}
+
+    # 4. Truly corrupt non-sentinel Species_Taxid still fails loudly with SchemaValidationError
+    bad_meta = _write_metacoxi_meta(
+        tmp_path / "bad_tid.tsv",
+        [{"Accession": "ACC_CORRUPT", "Species": "Homo sapiens", "Species_Taxid": "not_a_taxid"}],
+    )
+    pileup_bad = _write_pileup(
+        tmp_path / "pileup_bad.tsv",
+        [["ACC_CORRUPT", 20.0, 658, 0.42, 80.0, 520, 50, 50, 0.42, 20.0, 1.0]],
+    )
+    with pytest.raises(SchemaValidationError, match="Invalid Species_Taxid"):
+        profile_metacoxi("S_BAD", RunMode.CLINICAL, pileup_bad, bad_meta)

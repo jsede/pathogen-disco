@@ -296,13 +296,64 @@ def _dedup_flags(flags: list[str]) -> list[str]:
     return result
 
 
+_MISSING_VALUE_SENTINELS: frozenset[str] = frozenset({"", "na", "n/a", "nan", "none", "null", "-"})
+
+_METACOXI_FALLBACK_TAXID_COLS: tuple[str, ...] = (
+    "Genus_Taxid",
+    "Family_Taxid",
+    "Order_Taxid",
+    "Class_Taxid",
+    "Phylum_Taxid",
+    "Kingdom_Taxid",
+)
+
+_METACOXI_FALLBACK_NAME_COLS: tuple[str, ...] = (
+    "Genus",
+    "Family",
+    "Order",
+    "Class",
+    "Phylum",
+    "Kingdom",
+)
+
 _METACOXI_PROJECTED_COLS: list[str] = [
     "Accession",
     "Species_Taxid",
+    *_METACOXI_FALLBACK_TAXID_COLS,
     "Species",
-    "Phylum",
-    "Class",
+    *_METACOXI_FALLBACK_NAME_COLS,
 ]
+
+
+def _clean_optional_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip()
+    if cleaned.lower() in _MISSING_VALUE_SENTINELS:
+        return ""
+    return cleaned
+
+
+def _parse_optional_taxid(raw: Any, *, col_name: str, path: Path) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        if raw.is_integer():
+            val = int(raw)
+            return val if val > 0 else None
+        raise SchemaValidationError(f"Invalid {col_name} in {path}: {raw!r}")
+    cleaned = str(raw).strip()
+    if cleaned.lower() in _MISSING_VALUE_SENTINELS:
+        return None
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise SchemaValidationError(f"Invalid {col_name} in {path}: {raw!r}") from exc
+    return val if val > 0 else None
 
 
 def _validate_metacoxi_metadata_header(path: Path) -> bool:
@@ -342,15 +393,7 @@ def _scan_metacoxi_metadata_for_accessions(
     path: Path,
     target_accessions: Sequence[str],
 ) -> pl.DataFrame:
-    empty_projected = pl.DataFrame(
-        schema={
-            "Accession": pl.Utf8(),
-            "Species_Taxid": pl.Utf8(),
-            "Species": pl.Utf8(),
-            "Phylum": pl.Utf8(),
-            "Class": pl.Utf8(),
-        }
-    )
+    empty_projected = pl.DataFrame(schema={col: pl.Utf8() for col in _METACOXI_PROJECTED_COLS})
     if not target_accessions:
         return empty_projected
     try:
@@ -476,15 +519,7 @@ def profile_metacoxi(
     if has_meta_rows and target_accessions:
         meta_df = _scan_metacoxi_metadata_for_accessions(metacoxi_metadata, target_accessions)
     else:
-        meta_df = pl.DataFrame(
-            schema={
-                "Accession": pl.Utf8(),
-                "Species_Taxid": pl.Utf8(),
-                "Species": pl.Utf8(),
-                "Phylum": pl.Utf8(),
-                "Class": pl.Utf8(),
-            }
-        )
+        meta_df = pl.DataFrame(schema={col: pl.Utf8() for col in _METACOXI_PROJECTED_COLS})
 
     meta_unique = meta_df.unique(subset=["Accession"], keep="first", maintain_order=True)
     joined = filtered.join(meta_unique, left_on="ID", right_on="Accession", how="left")
@@ -492,26 +527,33 @@ def profile_metacoxi(
     grouped: dict[tuple[int | None, str], dict[str, Any]] = {}
     qc_flags: list[str] = []
     null_species_taxid_rows = 0
+    fallback_rank_taxid_rows = 0
+    skipped_no_taxid_rows = 0
     utf8_lossy_rows = 0
     unmatched_accessions = 0
 
     for row in joined.to_dicts():
         acc = str(row["ID"])
-        raw_tid = row.get("Species_Taxid")
-        if raw_tid is not None and not isinstance(raw_tid, int):
-            cleaned_tid = str(raw_tid).strip()
-            if cleaned_tid == "":
-                raw_tid = None
-            else:
-                try:
-                    raw_tid = int(cleaned_tid)
-                except ValueError as exc:
-                    raise SchemaValidationError(
-                        f"Invalid Species_Taxid in {metacoxi_metadata}: {raw_tid!r}"
-                    ) from exc
+        species_tid = _parse_optional_taxid(
+            row.get("Species_Taxid"),
+            col_name="Species_Taxid",
+            path=metacoxi_metadata,
+        )
+        higher_tids: dict[str, int | None] = {
+            col: _parse_optional_taxid(row.get(col), col_name=col, path=metacoxi_metadata)
+            for col in _METACOXI_FALLBACK_TAXID_COLS
+        }
 
-        if raw_tid is None:
+        raw_tid = species_tid
+        if species_tid is None:
             null_species_taxid_rows += 1
+            for col in _METACOXI_FALLBACK_TAXID_COLS:
+                cand_tid = higher_tids[col]
+                if cand_tid is not None:
+                    raw_tid = cand_tid
+                    fallback_rank_taxid_rows += 1
+                    break
+
         if (
             row.get("Species") is None
             and row.get("Phylum") is None
@@ -522,21 +564,33 @@ def profile_metacoxi(
         if any("\ufffd" in str(row.get(c) or "") for c in ("Species", "Phylum", "Class")):
             utf8_lossy_rows += 1
 
+        if raw_tid is None:
+            skipped_no_taxid_rows += 1
+            continue
+
         resolved_tid, res_status = tax_index.resolve_taxid(raw_tid)
         if res_status == "deleted":
             qc_flags.append("COI_DELETED_TAXID")
 
-        raw_species = str(row.get("Species") or "").strip()
+        raw_species = _clean_optional_text(row.get("Species"))
+        fallback_rank_name = ""
+        if not raw_species:
+            for name_col in _METACOXI_FALLBACK_NAME_COLS:
+                cand_name = _clean_optional_text(row.get(name_col))
+                if cand_name:
+                    fallback_rank_name = cand_name
+                    break
+
         if res_status == "merged" and resolved_tid is not None:
             canonical_species = tax_index.names.get(resolved_tid, "").strip()
-            species_name = canonical_species or raw_species or acc
+            species_name = canonical_species or raw_species or fallback_rank_name or acc
         else:
             if not raw_species and resolved_tid is not None:
                 raw_species = tax_index.names.get(resolved_tid, "").strip()
-            species_name = raw_species or acc
+            species_name = raw_species or fallback_rank_name or acc
 
-        phylum = str(row.get("Phylum") or "").strip()
-        class_name = str(row.get("Class") or "").strip()
+        phylum = _clean_optional_text(row.get("Phylum"))
+        class_name = _clean_optional_text(row.get("Class"))
         if (not phylum or not class_name) and resolved_tid is not None:
             td_phylum, td_class = tax_index.lineage_phylum_class(resolved_tid)
             if not phylum:
@@ -617,19 +671,29 @@ def profile_metacoxi(
             agg["is_parasite_or_vector"] = agg["is_parasite_or_vector"] or is_para
             agg["_is_vertebrate"] = agg["_is_vertebrate"] or is_vert
 
-    if null_species_taxid_rows > 0 or utf8_lossy_rows > 0 or unmatched_accessions > 0:
+    if (
+        null_species_taxid_rows > 0
+        or fallback_rank_taxid_rows > 0
+        or skipped_no_taxid_rows > 0
+        or utf8_lossy_rows > 0
+        or unmatched_accessions > 0
+    ):
         logger.warning(
             "MetaCOXI profiling telemetry for %s (%s): matched_rows=%d, null_species_taxid_rows=%d, "
-            "utf8_lossy_rows=%d, unmatched_accessions=%d",
+            "fallback_rank_taxid_rows=%d, skipped_no_taxid_rows=%d, utf8_lossy_rows=%d, unmatched_accessions=%d",
             sample_id,
             metacoxi_metadata,
             joined.height,
             null_species_taxid_rows,
+            fallback_rank_taxid_rows,
+            skipped_no_taxid_rows,
             utf8_lossy_rows,
             unmatched_accessions,
         )
 
     records = list(grouped.values())
+    if not records:
+        return empty_df, {**empty_meta, "qc_flags": _dedup_flags(qc_flags)}
     total_all_reads = sum(int(r["total_reads"]) for r in records)
     total_all_fold = sum(float(r["avg_fold_sum"]) for r in records)
 

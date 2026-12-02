@@ -808,6 +808,17 @@ def _read_tsv_resilient(
     return df, stats
 
 
+_OPTIONAL_MISSING_SENTINELS: tuple[str, ...] = (
+    "",
+    "na",
+    "n/a",
+    "nan",
+    "none",
+    "null",
+    "-",
+)
+
+
 def _cast_and_check_coercion(
     df: pl.DataFrame,
     numeric_types: Mapping[str, pl.DataType],
@@ -824,13 +835,22 @@ def _cast_and_check_coercion(
 
     cast_exprs: list[pl.Expr] = []
     pre_nonempty_masks: dict[str, pl.Expr] = {}
+    required_set = set(required_numeric_cols)
     for col, dtype in numeric_types.items():
         if col not in df.columns:
             continue
-        if col not in required_numeric_cols and df.schema[col] == pl.Utf8:
-            pre_nonempty_masks[col] = pl.col(col).is_not_null() & (
-                pl.col(col).str.strip_chars().str.len_chars() > 0
+        if col not in required_set and df.schema[col] == pl.Utf8:
+            stripped = pl.col(col).str.strip_chars()
+            is_missing_sentinel = stripped.str.to_lowercase().is_in(_OPTIONAL_MISSING_SENTINELS)
+            pre_nonempty_masks[col] = pl.col(col).is_not_null() & (~is_missing_sentinel)
+            cast_exprs.append(
+                pl.when(is_missing_sentinel)
+                .then(None)
+                .otherwise(stripped)
+                .cast(dtype, strict=False)
+                .alias(col)
             )
+            continue
         if df.schema[col] == dtype:
             continue
         if df.schema[col] == pl.Utf8:
@@ -839,7 +859,6 @@ def _cast_and_check_coercion(
             cast_exprs.append(pl.col(col).cast(dtype, strict=False))
 
     casted = df.with_columns(cast_exprs) if cast_exprs else df
-    required_set = set(required_numeric_cols)
     for col in required_numeric_cols:
         if col not in casted.columns:
             continue
