@@ -195,8 +195,8 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
     process_cfg = cfg.get("process", {})
     diamond_mem_raw = (process_cfg.get("withLabel:process_diamond_chunk") or {}).get("memory")
     diamond_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=1)
-    assert diamond_mem is not None and abs(diamond_mem - 192.0) < 1e-3 and diamond_mem <= 250.0, (
-        f"Expected process_diamond_chunk attempt-1 memory == 192.GB (<= 250.GB), got {diamond_mem} from {diamond_mem_raw!r}"
+    assert diamond_mem is not None and abs(diamond_mem - 128.0) < 1e-3 and diamond_mem <= 250.0, (
+        f"Expected process_diamond_chunk attempt-1 memory == 128.GB (<= 250.GB), got {diamond_mem} from {diamond_mem_raw!r}"
     )
     diamond_retry_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=2)
     assert diamond_retry_mem is not None and diamond_retry_mem > 250.0, (
@@ -471,7 +471,7 @@ def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Pat
     assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 1, f"Expected single -l in clusterOptions: {opts!r}"
     assert "-P" not in opts, f"Unexpected -P in clusterOptions: {opts!r}"
     assert re.match(
-        r"^-l\s+ncpus=28,mem=196608MB,jobfs=20GB,storage=scratch/on47\+gdata/on47\+gdata/xb25\+scratch/bk56\+gdata/bk56$",
+        r"^-l\s+ncpus=16,mem=131072MB,jobfs=20GB,storage=scratch/on47\+gdata/on47\+gdata/xb25\+scratch/bk56\+gdata/bk56$",
         opts,
     ), f"Unexpected clusterOptions format: {opts!r}"
     q_match = re.search(r"QUEUE_VAL=(.+)", proc.stdout)

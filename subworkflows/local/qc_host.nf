@@ -93,7 +93,9 @@ workflow QC_HOST {
         }
 
     HPRC_DEPLETE(ch_host_dep_branched.clinical, ch_manifest_sha, ch_manifest_map)
-    WILDLIFE_HANDLER_CHECK(ch_host_dep_branched.wildlife, ch_manifest_sha, ch_manifest_map)
+    def ch_wildlife_handler_in = ch_host_dep_branched.wildlife
+        .join(FASTP_AND_COMPLEXITY.out.fastp_json, by: 0)
+    WILDLIFE_HANDLER_CHECK(ch_wildlife_handler_in, ch_manifest_sha, ch_manifest_map)
 
     def ch_nonhost_reads = HPRC_DEPLETE.out.reads.mix(WILDLIFE_HANDLER_CHECK.out.reads)
     def ch_final_counts = HPRC_DEPLETE.out.counts_json.mix(WILDLIFE_HANDLER_CHECK.out.counts_json)

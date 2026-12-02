@@ -21,7 +21,7 @@ process WILDLIFE_HANDLER_CHECK {
         enabled: (((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish_mode(?:=|\s|$)/) ? (params.publish_mode ?: 'standard') : ((workflow.commandLine ?: '').toString().find(/(?:^|\s)--publish-mode(?:=|\s|$)/) ? (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard')) : ((params.publish_mode?.toString()?.trim() && params.publish_mode.toString().trim() != 'standard') ? params.publish_mode : (params.containsKey('publishMode') && params.publishMode != null ? params.publishMode : (params.publish_mode ?: 'standard'))))).toString().trim().toLowerCase() in ['standard', 'full'])
 
     input:
-    tuple val(meta), path(r1), path(r2)
+    tuple val(meta), path(r1), path(r2), path(fastp_json)
     val manifest_sha256
     val manifest_map
 
@@ -45,6 +45,12 @@ process WILDLIFE_HANDLER_CHECK {
 
     NH_LINES=\$(pigz -dc "${meta.id}_nonhost_R1.fastq.gz" | wc -l)
     NH_PAIRS=\$(( NH_LINES / 4 ))
+    RAW_PAIRS=\$(python3 -c 'import json, sys; d = json.loads(open(sys.argv[1], encoding="utf-8").read()); print(max(0, int(d.get("summary", {}).get("before_filtering", {}).get("total_reads", 0)) // 2))' "${fastp_json}" 2>/dev/null || echo 0)
+    DENOM_PAIRS="\${RAW_PAIRS}"
+    if [ "\${DENOM_PAIRS}" -le 0 ]; then
+        DENOM_PAIRS="\${NH_PAIRS}"
+    fi
+    HUMAN_PAIRS=0
     HANDLER_RPM="0.0"
 
     if [ "\${NH_PAIRS}" -gt 0 ]; then
@@ -56,11 +62,36 @@ process WILDLIFE_HANDLER_CHECK {
             -1 "${r1}" \\
             -2 "${r2}" \\
             -S handler.sam 2> handler_bt2.log
-        HUMAN_PAIRS=\$(samtools view -F 2308 handler.sam | awk '!seen[\$1]++ {c++} END {print c+0}')
-        HANDLER_RPM=\$(awk -v h="\${HUMAN_PAIRS}" -v tot="\${NH_PAIRS}" 'BEGIN { if (tot > 0) printf "%.4f", (h / tot) * 1000000.0; else print "0.0" }')
+        # Require proper pairs (-f 2), primary mapped (-F 2308), MAPQ >= 20 (-q 20),
+        # and edit distance NM <= 3% of read length on both mates to prevent conserved
+        # non-human mammalian exon/rRNA cross-mapping from inflating handler RPM.
+        HUMAN_PAIRS=\$(samtools view -f 2 -F 2308 -q 20 handler.sam | awk '
+            {
+                seqlen = length(\$10)
+                if (seqlen == 0 || \$10 == "*") next
+                nm = -1
+                for (i = 12; i <= NF; i++) {
+                    if (substr(\$i, 1, 5) == "NM:i:") {
+                        nm = substr(\$i, 6) + 0
+                        break
+                    }
+                }
+                if (nm >= 0 && nm <= 0.03 * seqlen) {
+                    mate_pass[\$1]++
+                }
+            }
+            END {
+                c = 0
+                for (q in mate_pass) {
+                    if (mate_pass[q] >= 2) c++
+                }
+                print c + 0
+            }
+        ')
+        HANDLER_RPM=\$(awk -v h="\${HUMAN_PAIRS}" -v tot="\${DENOM_PAIRS}" 'BEGIN { if (tot > 0) printf "%.4f", (h / tot) * 1000000.0; else print "0.0" }')
     fi
 
-    printf '{"human_handler_reads_rpm": %s}\\n' "\${HANDLER_RPM}" > "${meta.id}_handler_rpm.json"
+    printf '{"human_handler_reads_rpm": %s, "human_handler_read_pairs": %s, "denominator_raw_read_pairs": %s}\\n' "\${HANDLER_RPM}" "\${HUMAN_PAIRS}" "\${DENOM_PAIRS}" > "${meta.id}_handler_rpm.json"
     printf '{"nonhost_read_pairs": %s}\\n' "\${NH_PAIRS}" > "${meta.id}_nonhost_final_counts.json"
     """
 
@@ -70,7 +101,7 @@ process WILDLIFE_HANDLER_CHECK {
     set -euo pipefail
     cp -L "${r1}" "${meta.id}_nonhost_R1.fastq.gz"
     cp -L "${r2}" "${meta.id}_nonhost_R2.fastq.gz"
-    printf '{"human_handler_reads_rpm": 0.0}\\n' > "${meta.id}_handler_rpm.json"
+    printf '{"human_handler_reads_rpm": 0.0, "human_handler_read_pairs": 0, "denominator_raw_read_pairs": 0}\\n' > "${meta.id}_handler_rpm.json"
     if [ ${is_ntc} -eq 1 ]; then
         printf '{"nonhost_read_pairs": 18}\\n' > "${meta.id}_nonhost_final_counts.json"
     else

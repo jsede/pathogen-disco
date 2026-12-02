@@ -1002,6 +1002,26 @@
       tableWrapEl.appendChild(tbl);
     }
 
+    function formatTaxidCell(tid, ukey) {
+      if (tid !== null && tid !== undefined) {
+        return String(tid);
+      }
+      if (ukey && String(ukey).toLowerCase().indexOf("chimeric") !== -1) {
+        return "— (Chimera)";
+      }
+      return ukey || "—";
+    }
+
+    function matchesTaxonSpec(c, taxonSpec) {
+      var specStr = String(taxonSpec);
+      var bareSpec = specStr.indexOf("T:") === 0 ? specStr.slice(2) : specStr;
+      return (
+        c.k === specStr ||
+        (c.tid !== null && c.tid !== undefined && (String(c.tid) === specStr || String(c.tid) === bareSpec)) ||
+        (c.ukey && c.ukey === specStr)
+      );
+    }
+
     function renderAuditDrawer() {
       if (!auditWrapEl) {
         return;
@@ -1037,8 +1057,12 @@
 
       var qBody = el("tbody", "");
       qcalls.forEach(function (qcItem) {
-        var qTr = el("tr", "pd-row-hover");
         var qKey = qcItem.k + "|Q";
+        var qTr = el(
+          "tr",
+          "pd-row-hover" + (state.highlightKey === qKey ? " pd-row-highlight" : "")
+        );
+        qTr.setAttribute("data-taxon-key", qcItem.k);
         var qTdBtn = el("td", "");
         var qOpen = !!state.expanded[qKey];
         var qBtn = el("button", "pd-btn pd-btn-sm", qOpen ? "−" : "+");
@@ -1051,9 +1075,7 @@
         qTr.appendChild(qTdBtn);
 
         qTr.appendChild(el("td", "", qcItem.name));
-        qTr.appendChild(
-          el("td", "", qcItem.tid !== null && qcItem.tid !== undefined ? qcItem.tid : qcItem.ukey || "UNRESOLVED")
-        );
+        qTr.appendChild(el("td", "", formatTaxidCell(qcItem.tid, qcItem.ukey)));
         qTr.appendChild(el("td", "", qcItem._kg || "-"));
         qTr.appendChild(el("td", "", qcItem._qs || "-"));
         var qTdCt = el("td", "");
@@ -1081,37 +1103,67 @@
       var target = null;
       var iCall;
       for (iCall = 0; iCall < calls.length; iCall += 1) {
-        var c = calls[iCall];
-        if (
-          c.k === taxonSpec ||
-          (c.tid !== null && c.tid !== undefined && String(c.tid) === String(taxonSpec)) ||
-          (c.ukey && c.ukey === taxonSpec)
-        ) {
-          target = c;
+        if (matchesTaxonSpec(calls[iCall], taxonSpec)) {
+          target = calls[iCall];
           break;
         }
       }
-      if (!target) {
+      if (target) {
+        resetFilters();
+        state.tab = target._kg === "viruses" ? 0 : target.tab;
+        state.expanded[target.k] = true;
+        state.highlightKey = target.k;
+        renderTabs();
+        renderTable();
+        var rowEl = null;
+        if (tableWrapEl && typeof tableWrapEl.querySelectorAll === "function") {
+          var trs = tableWrapEl.querySelectorAll("tr[data-taxon-key]");
+          for (var rIdx = 0; rIdx < trs.length; rIdx += 1) {
+            if (trs[rIdx].getAttribute("data-taxon-key") === target.k) {
+              rowEl = trs[rIdx];
+              break;
+            }
+          }
+        }
+        if (rowEl && typeof rowEl.scrollIntoView === "function") {
+          rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
         return;
       }
-      resetFilters();
-      state.tab = target._kg === "viruses" ? 0 : target.tab;
-      state.expanded[target.k] = true;
-      state.highlightKey = target.k;
-      renderTabs();
-      renderTable();
-      var rowEl = null;
-      if (tableWrapEl && typeof tableWrapEl.querySelectorAll === "function") {
-        var trs = tableWrapEl.querySelectorAll("tr[data-taxon-key]");
-        for (var rIdx = 0; rIdx < trs.length; rIdx += 1) {
-          if (trs[rIdx].getAttribute("data-taxon-key") === target.k) {
-            rowEl = trs[rIdx];
+
+      var qTarget = null;
+      for (iCall = 0; iCall < qcalls.length; iCall += 1) {
+        if (matchesTaxonSpec(qcalls[iCall], taxonSpec)) {
+          qTarget = qcalls[iCall];
+          break;
+        }
+      }
+      if (!qTarget) {
+        return;
+      }
+      var auditDrawer =
+        typeof document.querySelector === "function"
+          ? document.querySelector("details.audit-drawer")
+          : null;
+      if (auditDrawer) {
+        auditDrawer.open = true;
+      }
+      var qKey = qTarget.k + "|Q";
+      state.expanded[qKey] = true;
+      state.highlightKey = qKey;
+      renderAuditDrawer();
+      var qRowEl = null;
+      if (auditWrapEl && typeof auditWrapEl.querySelectorAll === "function") {
+        var qTrs = auditWrapEl.querySelectorAll("tr[data-taxon-key]");
+        for (var qrIdx = 0; qrIdx < qTrs.length; qrIdx += 1) {
+          if (qTrs[qrIdx].getAttribute("data-taxon-key") === qTarget.k) {
+            qRowEl = qTrs[qrIdx];
             break;
           }
         }
       }
-      if (rowEl && typeof rowEl.scrollIntoView === "function") {
-        rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (qRowEl && typeof qRowEl.scrollIntoView === "function") {
+        qRowEl.scrollIntoView({ behavior: "smooth", block: "center" });
       }
     }
 

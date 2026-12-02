@@ -1446,9 +1446,12 @@ def test_unassembled_unverified_and_clonal_watchlist_rows_not_tier1_alert(
     )
     by_tid = {c.taxid: c for c in taxon_calls}
     assert by_tid[928303].evidence_basis == EvidenceBasis.READ_ONLY_KMER
+    assert by_tid[928303].quarantine_status == QuarantineStatus.DB_CONTAMINANT_OR_REPEAT
     assert by_tid[928303].is_tier1_alert is False
     assert by_tid[928303].is_curated_pathogen is False
     assert by_tid[928303].unassembled_verified_reads == 0
+    assert by_tid[928303].total_reads_attributed == 0
+    assert by_tid[928303].rpm_total_reads == 0.0
     assert by_tid[2697049].quarantine_status == QuarantineStatus.CLONAL_STACK_ARTIFACT
     assert by_tid[2697049].is_tier1_alert is False
     assert by_tid[2697049].is_curated_pathogen is False
@@ -1613,3 +1616,281 @@ def test_clinical_short_contig_cap_does_not_downgrade_primary_viral_genome(
     assert v_call.confidence_tier == ConfidenceTier.MODERATE_CONFIDENCE
     assert "DIVERGENT_VIRAL_HALLMARK" not in v_call.decision_trace
     assert v_call.call_tier == "PROBABLE_VIRAL_CANDIDATE"
+
+
+def test_round2_p1_unverified_kmer_no_merge_split_override_short_guard_fasta_sort_and_git_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 P1/P2 regressions: unverified merge skip, split-daughter override, short/10239 viral guard, FASTA sort, git_commit."""
+    from pathogen_disco.consensus.decision_engine import _write_viral_and_pathogen_contigs_fasta
+    from pathogen_disco.preflight.checks import _get_git_commit
+    from pathogen_disco.schemas.reports import ContigDecisionRecord, compute_call_tier
+
+    # 1. P1 #5: taxon with derived_from_chimeric_split warning but is_split_daughter=False is NOT SPLIT_LOW_CONFIDENCE
+    tier_mixed = compute_call_tier(
+        confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        kingdom_group=KingdomGroup.VIRUSES,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        warnings=["derived_from_chimeric_split"],
+        is_split_daughter=False,
+        mode=RunMode.WILDLIFE,
+        specimen_class=SpecimenClass.NON_STERILE,
+        has_viral_hallmark=True,
+    )
+    assert tier_mixed == "DIVERGENT_VIRAL_CANDIDATE"
+
+    tier_all_split = compute_call_tier(
+        confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        kingdom_group=KingdomGroup.VIRUSES,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        warnings=["derived_from_chimeric_split"],
+        is_split_daughter=True,
+        mode=RunMode.WILDLIFE,
+        specimen_class=SpecimenClass.NON_STERILE,
+        has_viral_hallmark=True,
+    )
+    assert tier_all_split == "SPLIT_LOW_CONFIDENCE"
+
+    # 2. P2 short-contig guard: CLINICAL_SHORT_CONTIG_CAP blocks has_viral_hallmark elevation
+    tier_short = compute_call_tier(
+        confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        kingdom_group=KingdomGroup.VIRUSES,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        decision_trace=["CLINICAL_SHORT_CONTIG_CAP"],
+        mode=RunMode.CLINICAL,
+        specimen_class=SpecimenClass.NON_STERILE,
+        has_viral_hallmark=True,
+    )
+    assert tier_short == "LOW_CONFIDENCE_CANDIDATE"
+
+    # 3. P1 #4: READ_ONLY_KMER never promotes in compute_call_tier and never adds reads to assembled CLEAN calls
+    assert (
+        compute_call_tier(
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            kingdom_group=KingdomGroup.BACTERIA,
+            evidence_basis=EvidenceBasis.READ_ONLY_KMER,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+        )
+        == "LOW_CONFIDENCE_READ_CANDIDATE"
+    )
+
+    taxdump_dir = _write_m2b_taxdump(tmp_path)
+    blast_tsv = _write_tsv(
+        tmp_path / "blast_r2.tsv",
+        BLAST_OUTFMT6_COLS,
+        [
+            {
+                "qseqid": "ctg_cov",
+                "sseqid": "NC_045512.2",
+                "pident": 99.0,
+                "length": 1200,
+                "mismatch": 5,
+                "gapopen": 0,
+                "qstart": 1,
+                "qend": 1200,
+                "sstart": 1,
+                "send": 1200,
+                "evalue": 1e-180,
+                "bitscore": 2100.0,
+                "qlen": 1200,
+                "slen": 29903,
+                "staxids": "2697049",
+                "stitle": "SARS-CoV-2",
+            }
+        ],
+    )
+    # Root 10239 (Viruses) phage fragment hitting nr alone without viral CDD hallmark
+    diamond_tsv = _write_tsv(
+        tmp_path / "diamond_r2.tsv",
+        DIAMOND_OUTFMT6_COLS,
+        [
+            {
+                "qseqid": "ctg_phage_1",
+                "sseqid": "WP_PHAGE",
+                "pident": 65.0,
+                "length": 200,
+                "mismatch": 60,
+                "gapopen": 1,
+                "qstart": 1,
+                "qend": 200,
+                "sstart": 1,
+                "send": 200,
+                "evalue": 1e-40,
+                "bitscore": 220.0,
+                "qlen": 200,
+                "slen": 300,
+                "staxids": "10239",
+                "stitle": "hypothetical phage protein [Viruses]",
+            }
+        ],
+    )
+    abund_tsv = _write_tsv(
+        tmp_path / "abund_r2.tsv",
+        ABUNDANCE_COLS,
+        [
+            {
+                "contig_id": "ctg_cov",
+                "contig_len_bp": 1200,
+                "mapped_reads": 100,
+                "rpm_total_reads": 1000.0,
+                "tpm_nonhost": 500.0,
+                "mean_depth": 12.0,
+                "median_depth": 12.0,
+                "coverage_breadth_pct": 99.0,
+            },
+            {
+                "contig_id": "ctg_phage",
+                "contig_len_bp": 700,
+                "mapped_reads": 10,
+                "rpm_total_reads": 100.0,
+                "tpm_nonhost": 50.0,
+                "mean_depth": 2.0,
+                "median_depth": 2.0,
+                "coverage_breadth_pct": 90.0,
+            },
+        ],
+    )
+    orf_tsv = _write_tsv(
+        tmp_path / "orf_r2.tsv",
+        ORF_MAP_COLS,
+        [
+            {
+                "orf_id": "ctg_phage_1",
+                "prodigal_id": "ctg_phage_1",
+                "parent_contig": "ctg_phage",
+                "orf_number": 1,
+                "start": 1,
+                "end": 600,
+                "strand": "+",
+                "nt_length": 600,
+                "aa_length_est": 200,
+                "retained_for_diamond": "true",
+            }
+        ],
+    )
+    cdd_tsv = _write_tsv(tmp_path / "cdd_r2.tsv", CDD_OUTFMT6_COLS, [])
+    unasm_tsv = _write_tsv(
+        tmp_path / "unasm_r2.tsv",
+        UNASSEMBLED_COLS,
+        [
+            {
+                "sample_id": "S_R2",
+                "taxid": 2697049,
+                "scientific_name": "Severe acute respiratory syndrome coronavirus 2",
+                "read_pairs": 50,
+                "distinct_kmer_positions": 500,
+                "read_dispersion_kmer_bins": 5,
+                "verified_by_alignment": "false",
+                "best_hit_taxid": 0,
+                "best_pident": 0.0,
+                "rpm_total_reads": 500.0,
+            }
+        ],
+    )
+    _, calls_r2, _ = run_consensus(
+        sample_id="S_R2",
+        mode=RunMode.CLINICAL,
+        input_type=InputType.RNA,
+        specimen_class=SpecimenClass.NON_STERILE,
+        taxdump_dir=taxdump_dir,
+        blast_paths=[blast_tsv],
+        diamond_paths=[diamond_tsv],
+        orf_map_path=orf_tsv,
+        cdd_paths=[cdd_tsv],
+        abundance_path=abund_tsv,
+        unassembled_path=unasm_tsv,
+        raw_read_pairs=100_000,
+        nonhost_read_pairs=80_000,
+    )
+    cov_call = next(c for c in calls_r2 if c.taxid == 2697049)
+    assert cov_call.assembly_status == "assembled"
+    assert cov_call.total_reads_attributed == 100
+    assert cov_call.rpm_total_reads == pytest.approx(1000.0)
+    assert cov_call.unassembled_verified_reads == 0
+
+    # Root 10239 without viral CDD hallmarks stays LOW_CONFIDENCE_CANDIDATE (not DIVERGENT_VIRAL_CANDIDATE)
+    root_v = next(c for c in calls_r2 if c.taxid == 10239)
+    assert root_v.call_tier == "LOW_CONFIDENCE_CANDIDATE"
+
+    # 4. P2 FASTA sort order: tier priority first, then descending contig length
+    fa_dir = tmp_path / "fa_sort"
+    recs = [
+        ContigDecisionRecord(
+            sample_id="S",
+            contig_id="c_low_long",
+            contig_len_bp=3000,
+            mapped_reads=10,
+            rpm_total_reads=10.0,
+            final_taxid=10239,
+            final_name="Viruses",
+            final_rank="no rank",
+            final_kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_NR_ONLY,
+            support_fraction=0.7,
+            mode=RunMode.WILDLIFE,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ),
+        ContigDecisionRecord(
+            sample_id="S",
+            contig_id="c_conf_short",
+            contig_len_bp=800,
+            mapped_reads=50,
+            rpm_total_reads=50.0,
+            final_taxid=2697049,
+            final_name="SARS-CoV-2",
+            final_rank="species",
+            final_kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            support_fraction=0.99,
+            mode=RunMode.WILDLIFE,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ),
+        ContigDecisionRecord(
+            sample_id="S",
+            contig_id="c_conf_long",
+            contig_len_bp=2500,
+            mapped_reads=200,
+            rpm_total_reads=200.0,
+            final_taxid=2697049,
+            final_name="SARS-CoV-2",
+            final_rank="species",
+            final_kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            support_fraction=0.99,
+            mode=RunMode.WILDLIFE,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ),
+    ]
+    _write_viral_and_pathogen_contigs_fasta(
+        fa_dir,
+        contigs_by_id={
+            "c_low_long": "A" * 100,
+            "c_conf_short": "C" * 100,
+            "c_conf_long": "G" * 100,
+        },
+        records=recs,
+    )
+    headers = [
+        ln.split("|")[0][1:]
+        for ln in (fa_dir / "viral_and_pathogen_contigs.fa")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.startswith(">")
+    ]
+    assert headers == ["c_conf_long", "c_conf_short", "c_low_long"]
+
+    # 5. P2 PATHOGEN_DISCO_GIT_COMMIT env var precedence
+    monkeypatch.setenv("PATHOGEN_DISCO_GIT_COMMIT", "deadbeef1234567890")
+    assert _get_git_commit() == "deadbeef1234567890"

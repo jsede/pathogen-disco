@@ -1,3 +1,46 @@
+def resolveProjectGitCommit(projDir, wfCommitId) {
+    if (wfCommitId && wfCommitId.toString().trim() && wfCommitId.toString().trim().toLowerCase() != 'unknown') {
+        return wfCommitId.toString().trim()
+    }
+    try {
+        def gitDir = new File(projDir.toString(), '.git')
+        if (gitDir.isFile()) {
+            def ptr = gitDir.getText('UTF-8').trim()
+            if (ptr.startsWith('gitdir:')) {
+                def rel = ptr.substring(7).trim()
+                def cand = new File(rel)
+                gitDir = cand.isAbsolute() ? cand : new File(projDir.toString(), rel)
+            }
+        }
+        def headFile = new File(gitDir, 'HEAD')
+        if (headFile.isFile()) {
+            def headTxt = headFile.getText('UTF-8').trim()
+            if (headTxt.startsWith('ref:')) {
+                def refName = headTxt.substring(4).trim()
+                def refFile = new File(gitDir, refName)
+                if (refFile.isFile()) {
+                    def sha = refFile.getText('UTF-8').trim()
+                    if (sha) return sha
+                }
+                def packed = new File(gitDir, 'packed-refs')
+                if (packed.isFile()) {
+                    def matchedSha = packed.readLines('UTF-8').findResult { line ->
+                        def t = line.trim()
+                        if (!t || t.startsWith('#') || t.startsWith('^')) return null
+                        def parts = t.split(/\s+/)
+                        return (parts.length >= 2 && parts[1] == refName) ? parts[0] : null
+                    }
+                    if (matchedSha) return matchedSha
+                }
+            } else if (headTxt ==~ /^[0-9a-fA-F]{7,64}$/) {
+                return headTxt
+            }
+        }
+    } catch (Exception ignored) {
+    }
+    return ''
+}
+
 process PREFLIGHT {
     tag "${effective_mode}:${effective_input_type}"
     label 'process_tiny'
@@ -36,6 +79,7 @@ process PREFLIGHT {
     def ntc_flag = params.strict_clinical_ntc ? "--strict-clinical-ntc" : "--no-strict-clinical-ntc"
     def stage_flag = effective_stage_core_nt ? "--stage-core-nt-to-jobfs" : ""
     def site_root_arg = params.site_root ? params.site_root.toString() : ""
+    def resolved_git_commit = resolveProjectGitCommit(projectDir, workflow.commitId)
     """
     set -euo pipefail
     if ! command -v pathogen-disco >/dev/null 2>&1; then
@@ -118,6 +162,13 @@ PYEOF
     SITE_ROOT_ARGS=()
     if [ -n "\${RESOLVED_SITE_ROOT}" ]; then
         SITE_ROOT_ARGS=(--site-root "\${RESOLVED_SITE_ROOT}")
+    fi
+    if [ -z "\${PATHOGEN_DISCO_GIT_COMMIT:-}" ]; then
+        PATHOGEN_DISCO_GIT_COMMIT="${resolved_git_commit}"
+        if [ -z "\${PATHOGEN_DISCO_GIT_COMMIT}" ] && command -v git >/dev/null 2>&1; then
+            PATHOGEN_DISCO_GIT_COMMIT="\$(git -C "${projectDir}" rev-parse HEAD 2>/dev/null || true)"
+        fi
+        export PATHOGEN_DISCO_GIT_COMMIT
     fi
 
     pathogen-disco preflight \\
@@ -154,6 +205,7 @@ Path("resolved_manifest.json").write_text(json.dumps(prov.get("resolved_manifest
     def ntc_flag = params.strict_clinical_ntc ? "--strict-clinical-ntc" : "--no-strict-clinical-ntc"
     def stage_flag = effective_stage_core_nt ? "--stage-core-nt-to-jobfs" : ""
     def site_root_arg = params.site_root ? params.site_root.toString() : ""
+    def resolved_git_commit = resolveProjectGitCommit(projectDir, workflow.commitId)
     """
     set -euo pipefail
     if ! command -v pathogen-disco >/dev/null 2>&1; then
@@ -236,6 +288,13 @@ PYEOF
     SITE_ROOT_ARGS=()
     if [ -n "\${RESOLVED_SITE_ROOT}" ]; then
         SITE_ROOT_ARGS=(--site-root "\${RESOLVED_SITE_ROOT}")
+    fi
+    if [ -z "\${PATHOGEN_DISCO_GIT_COMMIT:-}" ]; then
+        PATHOGEN_DISCO_GIT_COMMIT="${resolved_git_commit}"
+        if [ -z "\${PATHOGEN_DISCO_GIT_COMMIT}" ] && command -v git >/dev/null 2>&1; then
+            PATHOGEN_DISCO_GIT_COMMIT="\$(git -C "${projectDir}" rev-parse HEAD 2>/dev/null || true)"
+        fi
+        export PATHOGEN_DISCO_GIT_COMMIT
     fi
 
     pathogen-disco preflight \\

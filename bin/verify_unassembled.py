@@ -41,6 +41,33 @@ _VIRAL_REALM_NAMES: frozenset[str] = frozenset(
 
 _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
     {
+        # Viral high-consequence families/genera/species (canonical manifest watchlist + legacy TaxIDs)
+        10242,  # Orthopoxvirus
+        11019,  # Alphavirus
+        11072,  # Japanese encephalitis virus (legacy/species)
+        11118,  # Coronaviridae
+        11158,  # Paramyxoviridae
+        11266,  # Filoviridae
+        11286,  # Lyssavirus
+        11308,  # Orthomyxoviridae
+        11617,  # Arenaviridae
+        121791,  # Nipah virus (legacy)
+        178830,  # Bornaviridae
+        186538,  # Zaire ebolavirus (legacy)
+        260964,  # Henipavirus
+        694009,  # SARS-related coronavirus (legacy)
+        928303,  # Hendra henipavirus (legacy)
+        1335626,  # MERS-CoV
+        1980413,  # Hantaviridae
+        1980415,  # Nairoviridae
+        1980416,  # Peribunyaviridae
+        1980418,  # Phenuiviridae
+        2697049,  # SARS-CoV-2
+        3044782,  # Orthoflavivirus
+        3052223,  # Henipavirus hendraense
+        3052225,  # Henipavirus nipahense
+        3418604,  # Betacoronavirus pandemicum
+        # Bacterial, parasitic, and fungal Tier-1 pathogens
         173,
         235,
         236,
@@ -51,11 +78,15 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         666,
         777,
         782,
+        784,
         1392,
+        1491,
         1639,
         1769,
         1773,
         5207,
+        5501,
+        5658,
         5661,
         5691,
         5693,
@@ -75,6 +106,7 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         83554,
         120576,
         120577,
+        199306,
         498019,
         1218315,
     }
@@ -232,12 +264,26 @@ def _parse_bool(raw: str | bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _is_tier1_taxon(
+def _is_watchlist_tier1(
+    taxid: int,
+    taxdump: _MiniTaxDump,
+    watchlist: set[int],
+) -> bool:
+    """Return True strictly when taxid (or an ancestor) is in the Tier-1 watchlist."""
+    res_tid = taxdump.resolve(taxid)
+    ancs = taxdump.ancestors(res_tid)
+    if not ancs:
+        ancs = (res_tid,)
+    return any(anc in watchlist for anc in ancs)
+
+
+def _is_stage2_eligible(
     taxid: int,
     taxdump: _MiniTaxDump,
     watchlist: set[int],
     tsv_is_tier1: bool = False,
 ) -> bool:
+    """Return True when taxid is eligible for Stage-2/3 sensitive fallback (watchlist or viral)."""
     if tsv_is_tier1:
         return True
     res_tid = taxdump.resolve(taxid)
@@ -403,6 +449,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", required=True, help="Output 16-col unassembled_evidence.tsv path")
     parser.add_argument("--taxdump-dir", default="", help="Optional NCBI TaxDump directory")
     parser.add_argument("--nt-prefix", default="", help="Optional BLAST core_nt prefix")
+    parser.add_argument(
+        "--viral-nt-prefix",
+        default="",
+        help="Optional compact viral/Tier-1 BLAST DB prefix for fast Stage 2 dc-megablast",
+    )
+    parser.add_argument(
+        "--unasm_verify_dc_megablast",
+        "--unasm-verify-dc-megablast",
+        dest="unasm_verify_dc_megablast",
+        nargs="?",
+        const="true",
+        default="false",
+        help="Enable Stage 2 dc-megablast fallback against full core_nt (default: false; gated on 0 megablast hits & >=3 pairs across >=2 bins)",
+    )
     parser.add_argument("--dmnd-db", default="", help="Optional DIAMOND NR database path")
     parser.add_argument(
         "--unasm_verify_dmnd_fallback",
@@ -444,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
     cand_taxids: set[int] = set()
     resolved_to_cand: dict[int, int] = {}
     cand_tier1_flag: dict[int, bool] = {}
+    cand_stage2_flag: dict[int, bool] = {}
+    cand_read_pairs: dict[int, int] = {}
+    cand_kmer_bins: dict[int, int] = {}
 
     parsed_rows: list[tuple[int, dict[str, str]]] = []
     for row in candidate_rows:
@@ -454,7 +517,16 @@ def main(argv: list[str] | None = None) -> int:
         cand_taxids.add(cand_tid)
         resolved_to_cand[taxdump.resolve(cand_tid)] = cand_tid
         tsv_t1 = _parse_bool(row.get("is_tier1_candidate", "false"))
-        cand_tier1_flag[cand_tid] = _is_tier1_taxon(cand_tid, taxdump, watchlist, tsv_t1)
+        cand_tier1_flag[cand_tid] = _is_watchlist_tier1(cand_tid, taxdump, watchlist)
+        cand_stage2_flag[cand_tid] = _is_stage2_eligible(cand_tid, taxdump, watchlist, tsv_t1)
+        try:
+            cand_read_pairs[cand_tid] = int(row.get("read_pairs", "0"))
+        except ValueError:
+            cand_read_pairs[cand_tid] = 0
+        try:
+            cand_kmer_bins[cand_tid] = int(row.get("read_dispersion_kmer_bins", "0"))
+        except ValueError:
+            cand_kmer_bins[cand_tid] = 0
         parsed_rows.append((cand_tid, row))
 
     if not parsed_rows:
@@ -535,10 +607,13 @@ def main(argv: list[str] | None = None) -> int:
     stage2_hit_qseqids: set[str] = set()
 
     has_nt = bool(fa_records) and _nt_prefix_exists(args.nt_prefix)
+    has_viral_nt = bool(fa_records) and _nt_prefix_exists(args.viral_nt_prefix)
+    dc_megablast_enabled = _parse_bool(args.unasm_verify_dc_megablast)
     dmnd_enabled = _parse_bool(args.unasm_verify_dmnd_fallback)
     dmnd_path = Path(args.dmnd_db.strip()) if args.dmnd_db.strip() else None
     has_dmnd = dmnd_enabled and dmnd_path is not None and dmnd_path.is_file()
 
+    stage1_confirmed_taxa: set[int] = set()
     if has_nt:
         blast_ran = True
         stage1_out = _run_aligner(
@@ -565,21 +640,49 @@ def main(argv: list[str] | None = None) -> int:
         stage1_hits = _parse_hits(stage1_out)
         all_hits.extend(stage1_hits)
         stage1_hit_qseqids = {h[0] for h in stage1_hits}
+        for qseqid, staxid_list, _pident, _evalue, _bitscore, _evalue_str in stage1_hits:
+            hit_cand_tid = read_to_cand.get(qseqid)
+            if hit_cand_tid is None:
+                hit_cand_tid = base_id_to_cand.get(qseqid.split("|k2_taxid=")[0])
+            if hit_cand_tid is not None and _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump) is not None:
+                stage1_confirmed_taxa.add(hit_cand_tid)
 
-        # Stage 2: dc-megablast ONLY on unhit Tier-1 candidate reads.
-        tier1_unhit = [
-            (qseqid, seq_lines)
-            for qseqid, _k2_tid, seq_lines in fa_records
-            if qseqid not in stage1_hit_qseqids
-            and qseqid in read_to_cand
-            and cand_tier1_flag.get(read_to_cand[qseqid], False)
-            and seq_lines
-        ]
-        if tier1_unhit:
+    # Stage 2: dc-megablast fallback.
+    # - Disabled by default against full 2.3 TB core_nt (prevents >1h walltime timeouts).
+    # - Auto-runs against a compact --viral-nt-prefix DB when configured.
+    # - When explicitly opted in on full core_nt (--unasm_verify_dc_megablast true), gated
+    #   strictly on taxa with 0 megablast-confirmed reads AND >=3 pairs across >=2 k-mer bins.
+    stage2_db = ""
+    stage2_strict_gate = False
+    if has_viral_nt:
+        stage2_db = args.viral_nt_prefix.strip()
+        stage2_strict_gate = False
+    elif has_nt and dc_megablast_enabled:
+        stage2_db = args.nt_prefix.strip()
+        stage2_strict_gate = True
+
+    if stage2_db and fa_records:
+        blast_ran = True
+        stage2_unhit: list[tuple[str, list[str]]] = []
+        for qseqid, _k2_tid, seq_lines in fa_records:
+            if qseqid in stage1_hit_qseqids or not seq_lines:
+                continue
+            cand_tid_for_read = read_to_cand.get(qseqid)
+            if cand_tid_for_read is None or not cand_stage2_flag.get(cand_tid_for_read, False):
+                continue
+            if stage2_strict_gate:
+                if cand_tid_for_read in stage1_confirmed_taxa:
+                    continue
+                if cand_read_pairs.get(cand_tid_for_read, 0) < 3:
+                    continue
+                if cand_kmer_bins.get(cand_tid_for_read, 0) < 2:
+                    continue
+            stage2_unhit.append((qseqid, seq_lines))
+        if stage2_unhit:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 dc_fa = Path(tmp_dir) / "tier1_unhit_dc.fa"
                 with dc_fa.open("w", encoding="utf-8", newline="\n") as fh:
-                    for qseqid, seq_lines in tier1_unhit:
+                    for qseqid, seq_lines in stage2_unhit:
                         fh.write(f">{qseqid}\n")
                         for sl in seq_lines:
                             fh.write(f"{sl}\n")
@@ -589,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
                         "-task",
                         "dc-megablast",
                         "-db",
-                        args.nt_prefix.strip(),
+                        stage2_db,
                         "-query",
                         str(dc_fa),
                         "-max_hsps",
@@ -618,7 +721,7 @@ def main(argv: list[str] | None = None) -> int:
                 for qseqid, _k2_tid, seq_lines in fa_records
                 if qseqid not in hit_so_far
                 and qseqid in read_to_cand
-                and cand_tier1_flag.get(read_to_cand[qseqid], False)
+                and cand_stage2_flag.get(read_to_cand[qseqid], False)
                 and seq_lines
             ]
         else:

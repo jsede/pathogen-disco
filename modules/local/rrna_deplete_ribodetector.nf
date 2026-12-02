@@ -16,9 +16,39 @@ process RRNA_DEPLETE_RIBODETECTOR {
     script:
     """
     set -euo pipefail
+    READ_LEN=\$(python3 -c '
+import gzip, sys
+
+path = sys.argv[1]
+total_len = 0
+n_reads = 0
+try:
+    with open(path, "rb") as probe:
+        is_gz = probe.read(2) == bytes([31, 139])
+    opener = gzip.open if is_gz else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        while n_reads < 10000:
+            hdr = fh.readline()
+            if not hdr:
+                break
+            seq = fh.readline()
+            fh.readline()
+            fh.readline()
+            if not seq:
+                break
+            s = seq.strip()
+            if s:
+                total_len += len(s)
+                n_reads += 1
+except Exception:
+    n_reads = 0
+mean_len = int(round(total_len / n_reads)) if n_reads > 0 else 150
+print(max(50, mean_len))
+' "${r1}")
+
     ribodetector_cpu \\
         -t ${task.cpus} \\
-        -l 150 \\
+        -l "\${READ_LEN}" \\
         -i "${r1}" "${r2}" \\
         -e rrna \\
         --chunk_size 256 \\

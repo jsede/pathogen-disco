@@ -1098,6 +1098,11 @@ def _build_cohort_dashboard_inputs(
         ctx = ctx_by_sample.get(sid)
         is_ntc = bool(ctx.is_negative_control) if ctx is not None else False
         for call in merged_calls_by_sample.get(sid, ()):
+            if (
+                call.evidence_basis == EvidenceBasis.READ_ONLY_KMER
+                and call.quarantine_status == QuarantineStatus.DB_CONTAMINANT_OR_REPEAT
+            ):
+                continue
             is_kitome_or_hop = call.quarantine_status in {
                 QuarantineStatus.INDEX_HOP_SUSPECT,
                 QuarantineStatus.LIKELY_KITOME,
@@ -1132,6 +1137,7 @@ def _build_cohort_dashboard_inputs(
                     "priority": is_priority,
                     "max_rpm": rpm_val,
                     "samples": set(),
+                    "clean_samples": set(),
                     "ntcs": set(),
                     "quars": set(),
                 }
@@ -1142,7 +1148,9 @@ def _build_cohort_dashboard_inputs(
             st["samples"].add(sid)
             if is_ntc:
                 st["ntcs"].add(sid)
-            if call.quarantine_status != QuarantineStatus.CLEAN:
+            if call.quarantine_status == QuarantineStatus.CLEAN:
+                st["clean_samples"].add(sid)
+            else:
                 st["quars"].add(sid)
 
     priority_taxa = [t for t in taxon_stats.values() if t["priority"]]
@@ -1170,6 +1178,7 @@ def _build_cohort_dashboard_inputs(
                 "kg": t["kg"],
                 "max_rpm": round(t["max_rpm"], 2),
                 "n_pos": len(t["samples"]),
+                "n_clean": len(t["clean_samples"]),
                 "n_ntc": len(t["ntcs"]),
                 "n_quar": len(t["quars"]),
             }

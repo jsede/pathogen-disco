@@ -59,7 +59,7 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
         assert key in process_cfg, f"Missing process selector '{key}' in resolved Nextflow config"
 
     diamond_cfg = process_cfg["withLabel:process_diamond_chunk"]
-    assert diamond_cfg.get("cpus") == 28
+    assert diamond_cfg.get("cpus") == 16
     ext_cfg = diamond_cfg.get("ext", {}) if isinstance(diamond_cfg, dict) else {}
     jobfs_gb = parse_nf_memory_gb(ext_cfg.get("jobfs"))
     assert jobfs_gb is not None and abs(jobfs_gb - 20.0) < 1e-3, (
@@ -75,7 +75,16 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
 
     blast_cfg = process_cfg["withLabel:process_blast_chunk"]
     assert blast_cfg.get("cpus") == 8
+    assert "72.GB" in str(blast_cfg.get("memory"))
+    consensus_cfg = process_cfg["withLabel:process_consensus"]
+    assert "36.GB" in str(consensus_cfg.get("memory"))
+    unasm_kmer_cfg = process_cfg["withName:UNASSEMBLED_KMER"]
+    assert "144.GB" in str(unasm_kmer_cfg.get("memory"))
+    unasm_verify_cfg = process_cfg["withName:UNASSEMBLED_VERIFY"]
+    assert "72.GB" in str(unasm_verify_cfg.get("memory"))
+    assert "3.h" in str(unasm_verify_cfg.get("time"))
     assert params_cfg.get("unasm_verify_max_reads") == 5000
+    assert params_cfg.get("unasm_verify_dc_megablast") is False
     assert params_cfg.get("unasm_verify_dmnd_fallback") is False
 
     base_config_path = REPO_ROOT / "conf" / "base.config"

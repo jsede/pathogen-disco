@@ -330,6 +330,9 @@ def _validate_gzip_fastq(path: Path) -> str | None:
 
 
 def _get_git_commit() -> str:
+    env_commit = os.environ.get("PATHOGEN_DISCO_GIT_COMMIT", "").strip()
+    if env_commit and env_commit.lower() != "unknown":
+        return env_commit
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "HEAD"],

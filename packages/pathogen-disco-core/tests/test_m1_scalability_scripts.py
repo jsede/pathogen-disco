@@ -698,6 +698,7 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
             (3044782, 11050, "genus"),
             (11072, 3044782, "species"),
             (10847, 10239, "species"),
+            (3047779, 2559587, "species"),
             (131567, 1, "cellular root"),
             (2, 131567, "domain"),
             (1280, 2, "species"),
@@ -717,6 +718,7 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
             (3044782, "Orthoflavivirus", "scientific name"),
             (11072, "Japanese encephalitis virus", "scientific name"),
             (10847, "Enterobacteria phage phiX174", "scientific name"),
+            (3047779, "Cucumber green mottle mosaic virus", "scientific name"),
             (131567, "cellular organisms", "scientific name"),
             (2, "Bacteria", "scientific name"),
             (1280, "Staphylococcus aureus", "scientific name"),
@@ -732,18 +734,25 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
     (nt_dir / "core_nt.nal").write_text("TITLE core_nt\n", encoding="utf-8")
     nt_prefix = nt_dir / "core_nt"
 
+    viral_nt_dir = tmp_path / "viral_nt"
+    viral_nt_dir.mkdir()
+    (viral_nt_dir / "viral_nt.nal").write_text("TITLE viral_nt\n", encoding="utf-8")
+    viral_nt_prefix = viral_nt_dir / "viral_nt"
+
     dmnd_db = tmp_path / "nr.dmnd"
     dmnd_db.write_bytes(b"DMND")
 
     # Candidates:
-    # 1. 2697049 (SARS-CoV-2, Tier 1, 2 dispersed reads):
+    # 1. 2697049 (SARS-CoV-2, Watchlist Tier 1, 2 dispersed reads):
     #    - r_sars_1 hits via megablast with merged+multi staxids "9606;999999" (confirm!)
-    #    - r_sars_2 misses megablast, hits via dc-megablast with strain 2697050 (confirm!)
-    # 2. 11072 (JEV, Tier 1, 1 dispersed read):
+    #    - r_sars_2 misses megablast, hits via dc-megablast with strain 2697050 ONLY when viral_nt is configured
+    # 2. 11072 (JEV, Watchlist Tier 1, 1 dispersed read):
     #    - r_jev_1 misses megablast AND dc-megablast, hits via diamond blastx ONLY when fallback=true
-    # 3. 10847 (phiX174, Tier 1, 1 dispersed read):
+    # 3. 3047779 (Cucumber virus, non-watchlist virus, 4 dispersed reads across 2 bins):
+    #    - r_cuc_1 misses megablast, hits via dc-megablast when enabled; is_tier1_alert MUST stay false!
+    # 4. 10847 (phiX174, non-watchlist virus, 1 dispersed read):
     #    - r_fp_1 hits Human 9606 in megablast (FP: reads_aligned=1, reads_taxon_confirmed=0!)
-    # 4. 1280 (S. aureus, Tier 2 clonal stack, 1 read):
+    # 5. 1280 (S. aureus, Tier 2 clonal stack, 1 read):
     #    - r_clonal_1 misses megablast -> MUST NOT be sent to dc-megablast or diamond!
     cand_tsv = tmp_path / "S1_unasm_candidates.tsv"
     cand_tsv.write_text(
@@ -752,6 +761,7 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
                 "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\treads_sampled_for_verify\tmean_k2_conf\tpriority_tier\tis_tier1_candidate",
                 "2697049\tSevere acute respiratory syndrome coronavirus 2\t2\t40\t2\t20.0\t2\t0.9000\t1\ttrue",
                 "11072\tJapanese encephalitis virus\t1\t20\t2\t10.0\t1\t0.8500\t1\ttrue",
+                "3047779\tCucumber green mottle mosaic virus\t4\t80\t2\t40.0\t1\t0.8200\t1\ttrue",
                 "10847\tEnterobacteria phage phiX174\t1\t20\t2\t10.0\t1\t0.8000\t1\ttrue",
                 "1280\tStaphylococcus aureus\t5\t8\t1\t50.0\t1\t0.7000\t2\tfalse",
             ]
@@ -769,6 +779,8 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
                 "TGCA" * 20,
                 ">r_jev_1|k2_taxid=11072|k2_conf=0.85",
                 "AACC" * 20,
+                ">r_cuc_1|k2_taxid=3047779|k2_conf=0.82",
+                "CCGG" * 20,
                 ">r_fp_1|k2_taxid=10847|k2_conf=0.80",
                 "GGTT" * 20,
                 ">r_clonal_1|k2_taxid=1280|k2_conf=0.70",
@@ -791,10 +803,11 @@ from pathlib import Path
 
 args = sys.argv[1:]
 task = args[args.index("-task") + 1]
+db = Path(args[args.index("-db") + 1]).name
 query = Path(args[args.index("-query") + 1]).read_text(encoding="utf-8")
 qids = [line[1:].strip().split()[0] for line in query.splitlines() if line.startswith(">")]
 with open({str(invocations_log)!r}, "a", encoding="utf-8") as log:
-    log.write(f"blastn:{{task}}:" + ",".join(qids) + "\\n")
+    log.write(f"blastn:{{task}}:{{db}}:" + ",".join(qids) + "\\n")
 
 if task == "megablast":
     print("r_sars_1|k2_taxid=2697049|k2_conf=0.90\\t9606;999999\\t99.5\\t1e-30\\t145.0")
@@ -803,7 +816,10 @@ elif task == "dc-megablast":
     assert "r_sars_1|k2_taxid=2697049|k2_conf=0.90" not in qids
     assert "r_fp_1|k2_taxid=10847|k2_conf=0.80" not in qids
     assert "r_clonal_1|k2_taxid=1280|k2_conf=0.70" not in qids
-    print("r_sars_2|k2_taxid=2697049|k2_conf=0.88\\t2697050\\t91.2\\t2e-18\\t98.0")
+    if "r_sars_2|k2_taxid=2697049|k2_conf=0.88" in qids:
+        print("r_sars_2|k2_taxid=2697049|k2_conf=0.88\\t2697050\\t91.2\\t2e-18\\t98.0")
+    if "r_cuc_1|k2_taxid=3047779|k2_conf=0.82" in qids:
+        print("r_cuc_1|k2_taxid=3047779|k2_conf=0.82\\t3047779\\t90.5\\t1e-16\\t92.0")
 """,
     )
     _write_executable(
@@ -825,8 +841,8 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
     env = os.environ.copy()
     env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
 
-    # Run A: --unasm_verify_dmnd_fallback false (default) -> diamond MUST NOT run
-    out_no_dmnd = tmp_path / "S1.no_dmnd.unassembled_evidence.tsv"
+    # Run A (P0 default): full core_nt with dc_megablast=false & dmnd_fallback=false -> ONLY megablast runs
+    out_default = tmp_path / "S1.default.unassembled_evidence.tsv"
     subprocess.run(
         [
             sys.executable,
@@ -846,30 +862,23 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
             "--threads",
             "2",
             "--out",
-            str(out_no_dmnd),
+            str(out_default),
         ],
         env=env,
         check=True,
     )
     log_a = invocations_log.read_text(encoding="utf-8").splitlines()
-    assert len(log_a) == 2
-    assert log_a[0].startswith("blastn:megablast:")
-    assert (
-        log_a[1]
-        == "blastn:dc-megablast:r_sars_2|k2_taxid=2697049|k2_conf=0.88,r_jev_1|k2_taxid=11072|k2_conf=0.85"
-    )
-    df_a = read_unassembled_evidence(out_no_dmnd)
+    assert len(log_a) == 1
+    assert log_a[0].startswith("blastn:megablast:core_nt:")
+    df_a = read_unassembled_evidence(out_default)
     by_tid_a = {int(r["taxid"]): r for r in df_a.iter_rows(named=True)}
     assert by_tid_a[2697049]["verified_by_alignment"] is True
-    assert by_tid_a[2697049]["reads_sampled_for_verify"] == 2
-    assert by_tid_a[2697049]["reads_aligned"] == 2
-    assert by_tid_a[2697049]["reads_taxon_confirmed"] == 2
-    assert by_tid_a[2697049]["verified_fraction"] == pytest.approx(1.0)
+    assert by_tid_a[2697049]["reads_taxon_confirmed"] == 1
     assert by_tid_a[2697049]["is_tier1_alert"] is True
-    # JEV unverified without diamond fallback
     assert by_tid_a[11072]["verified_by_alignment"] is False
-    assert by_tid_a[11072]["is_tier1_alert"] is False
     assert by_tid_a[11072]["best_hit_evalue"] is None
+    assert by_tid_a[3047779]["verified_by_alignment"] is False
+    assert by_tid_a[3047779]["is_tier1_alert"] is False
     # phiX174 FP hit: aligned=1, confirmed=0, unverified!
     assert by_tid_a[10847]["reads_aligned"] == 1
     assert by_tid_a[10847]["reads_taxon_confirmed"] == 0
@@ -878,7 +887,44 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
     assert by_tid_a[10847]["best_pident"] == 0.0
     assert by_tid_a[10847]["is_tier1_alert"] is False
 
-    # Run B: --unasm_verify_dmnd_fallback true -> diamond rescues unhit Tier-1 JEV
+    # Run B: opt-in --unasm_verify_dc_megablast true on full core_nt enforces strict taxon gate
+    # (0 megablast hits AND >=3 pairs across >=2 bins -> ONLY 3047779 qualifies, NOT 2697049 or 11072!)
+    invocations_log.unlink()
+    out_strict_dc = tmp_path / "S1.strict_dc.unassembled_evidence.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--sample-id",
+            "S1",
+            "--candidates-tsv",
+            str(cand_tsv),
+            "--candidates-fa",
+            str(cand_fa),
+            "--taxdump-dir",
+            str(td),
+            "--nt-prefix",
+            str(nt_prefix),
+            "--unasm_verify_dc_megablast",
+            "true",
+            "--threads",
+            "2",
+            "--out",
+            str(out_strict_dc),
+        ],
+        env=env,
+        check=True,
+    )
+    log_b = invocations_log.read_text(encoding="utf-8").splitlines()
+    assert len(log_b) == 2
+    assert log_b[1] == "blastn:dc-megablast:core_nt:r_cuc_1|k2_taxid=3047779|k2_conf=0.82"
+    df_b = read_unassembled_evidence(out_strict_dc)
+    by_tid_b = {int(r["taxid"]): r for r in df_b.iter_rows(named=True)}
+    assert by_tid_b[3047779]["verified_by_alignment"] is True
+    # Non-watchlist virus is Stage-2 eligible yet NEVER marked is_tier1_alert=true!
+    assert by_tid_b[3047779]["is_tier1_alert"] is False
+
+    # Run C: compact --viral-nt-prefix auto-runs dc-megablast + --unasm_verify_dmnd_fallback true rescues JEV
     invocations_log.unlink()
     out_with_dmnd = tmp_path / "S1.with_dmnd.unassembled_evidence.tsv"
     subprocess.run(
@@ -895,6 +941,8 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
             str(td),
             "--nt-prefix",
             str(nt_prefix),
+            "--viral-nt-prefix",
+            str(viral_nt_prefix),
             "--dmnd-db",
             str(dmnd_db),
             "--unasm_verify_dmnd_fallback",
@@ -907,16 +955,25 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
         env=env,
         check=True,
     )
-    log_b = invocations_log.read_text(encoding="utf-8").splitlines()
-    assert len(log_b) == 3
-    assert log_b[2] == "diamond:r_jev_1|k2_taxid=11072|k2_conf=0.85"
+    log_c = invocations_log.read_text(encoding="utf-8").splitlines()
+    assert len(log_c) == 3
+    assert (
+        log_c[1]
+        == "blastn:dc-megablast:viral_nt:r_sars_2|k2_taxid=2697049|k2_conf=0.88,r_jev_1|k2_taxid=11072|k2_conf=0.85,r_cuc_1|k2_taxid=3047779|k2_conf=0.82"
+    )
+    assert log_c[2] == "diamond:r_jev_1|k2_taxid=11072|k2_conf=0.85"
 
-    df_b = read_unassembled_evidence(out_with_dmnd)
-    by_tid_b = {int(r["taxid"]): r for r in df_b.iter_rows(named=True)}
-    assert by_tid_b[11072]["verified_by_alignment"] is True
-    assert by_tid_b[11072]["best_hit_taxid"] == 11072
-    assert by_tid_b[11072]["best_hit_evalue"] == pytest.approx(5e-14)
-    assert by_tid_b[11072]["is_tier1_alert"] is True
+    df_c = read_unassembled_evidence(out_with_dmnd)
+    by_tid_c = {int(r["taxid"]): r for r in df_c.iter_rows(named=True)}
+    assert by_tid_c[2697049]["reads_taxon_confirmed"] == 2
+    assert by_tid_c[2697049]["verified_fraction"] == pytest.approx(1.0)
+    assert by_tid_c[2697049]["is_tier1_alert"] is True
+    assert by_tid_c[11072]["verified_by_alignment"] is True
+    assert by_tid_c[11072]["best_hit_taxid"] == 11072
+    assert by_tid_c[11072]["best_hit_evalue"] == pytest.approx(5e-14)
+    assert by_tid_c[11072]["is_tier1_alert"] is True
+    assert by_tid_c[3047779]["verified_by_alignment"] is True
+    assert by_tid_c[3047779]["is_tier1_alert"] is False
 
     # End-to-end ingestion into run_consensus()
     cfg = RunConfig(
@@ -943,10 +1000,16 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
     assert calls_by_tid[11072].evidence_basis == EvidenceBasis.READ_ONLY_VERIFIED
     assert calls_by_tid[11072].is_tier1_alert is True
 
+    # BLASTn-disproved unverified Kraken2 ghost (10847) is quarantined with 0 attributed reads/RPM
+    assert calls_by_tid[10847].quarantine_status == QuarantineStatus.DB_CONTAMINANT_OR_REPEAT
     assert calls_by_tid[10847].evidence_basis == EvidenceBasis.READ_ONLY_KMER
     assert calls_by_tid[10847].is_tier1_alert is False
+    assert calls_by_tid[10847].total_reads_attributed == 0
+    assert calls_by_tid[10847].rpm_total_reads == 0.0
 
     assert calls_by_tid[1280].quarantine_status == QuarantineStatus.CLONAL_STACK_ARTIFACT
+    assert calls_by_tid[1280].total_reads_attributed == 0
+    assert calls_by_tid[1280].rpm_total_reads == 0.0
 
     # --stub and empty candidates TSV
     out_stub = tmp_path / "S1.stub.unassembled_evidence.tsv"
@@ -969,7 +1032,7 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
         check=True,
     )
     df_stub = read_unassembled_evidence(out_stub)
-    assert df_stub.height == 4
+    assert df_stub.height == 5
     assert all(df_stub["verified_by_alignment"].to_list())
 
     empty_tsv = tmp_path / "empty_cand.tsv"
@@ -1262,3 +1325,6 @@ if task == "megablast":
     assert calls_by_tid[487].is_tier1_alert is False
     assert calls_by_tid[573].evidence_basis == EvidenceBasis.READ_ONLY_VERIFIED
     assert calls_by_tid[562].evidence_basis == EvidenceBasis.READ_ONLY_KMER
+    assert calls_by_tid[562].quarantine_status == QuarantineStatus.DB_CONTAMINANT_OR_REPEAT
+    assert calls_by_tid[562].total_reads_attributed == 0
+    assert calls_by_tid[562].rpm_total_reads == 0.0

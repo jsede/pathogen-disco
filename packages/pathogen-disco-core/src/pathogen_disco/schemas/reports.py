@@ -276,9 +276,7 @@ def compute_call_tier(
     if kingdom_group == KingdomGroup.UNCLASSIFIED:
         return "UNCLASSIFIED_BACKGROUND"
 
-    if (
-        is_split_daughter or "derived_from_chimeric_split" in warnings
-    ) and confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE:
+    if is_split_daughter and confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE:
         return "SPLIT_LOW_CONFIDENCE"
 
     trace_set = set(decision_trace)
@@ -294,6 +292,9 @@ def compute_call_tier(
         )
         if tier1_verified:
             return "TRACE_ALERT_REVIEW"
+        return "LOW_CONFIDENCE_READ_CANDIDATE"
+
+    if evidence_basis == EvidenceBasis.READ_ONLY_KMER:
         return "LOW_CONFIDENCE_READ_CANDIDATE"
 
     effective_mode = mode if mode is not None else RunMode.CLINICAL
@@ -315,10 +316,14 @@ def compute_call_tier(
             if "NOVEL_LINEAGE_CANDIDATE" in trace_set or "DIVERGENT_VIRAL_HALLMARK" in trace_set:
                 return "DIVERGENT_VIRAL_CANDIDATE"
             return "PROBABLE_VIRAL_CANDIDATE"
-        if evidence_basis != EvidenceBasis.RRNA_MARKER_ONLY and (
-            has_viral_hallmark
-            or "DIVERGENT_VIRAL_HALLMARK" in trace_set
-            or "NOVEL_LINEAGE_CANDIDATE" in trace_set
+        if (
+            evidence_basis != EvidenceBasis.RRNA_MARKER_ONLY
+            and "CLINICAL_SHORT_CONTIG_CAP" not in trace_set
+            and (
+                has_viral_hallmark
+                or "DIVERGENT_VIRAL_HALLMARK" in trace_set
+                or "NOVEL_LINEAGE_CANDIDATE" in trace_set
+            )
         ):
             return "DIVERGENT_VIRAL_CANDIDATE"
         return "LOW_CONFIDENCE_CANDIDATE"

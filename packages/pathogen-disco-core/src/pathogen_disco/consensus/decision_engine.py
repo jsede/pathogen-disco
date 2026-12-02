@@ -495,6 +495,22 @@ def _extract_contig_sequence(
     return contigs_by_id.get(rec.contig_id)
 
 
+_FASTA_CALL_TIER_PRIORITY: dict[str, int] = {
+    "CONFIRMED_PATHOGEN": 0,
+    "CONFIRMED_VIRAL_DETECTION": 0,
+    "PROBABLE_PATHOGEN": 1,
+    "PROBABLE_VIRAL_CANDIDATE": 1,
+    "PROBABLE_UNASSEMBLED": 1,
+    "DIVERGENT_VIRAL_CANDIDATE": 2,
+    "TRACE_ALERT_REVIEW": 3,
+    "CURATED_PATHOGEN": 4,
+    "DETECTED_ORGANISM": 5,
+    "LOW_CONFIDENCE_CANDIDATE": 6,
+    "LOW_CONFIDENCE_READ_CANDIDATE": 6,
+    "SPLIT_LOW_CONFIDENCE": 7,
+}
+
+
 def _write_viral_and_pathogen_contigs_fasta(
     out_dir: Path,
     *,
@@ -507,10 +523,17 @@ def _write_viral_and_pathogen_contigs_fasta(
         out_path.write_bytes(b"")
         return
 
+    eligible = [rec for rec in records if _is_viral_or_pathogen_contig(rec)]
+    eligible.sort(
+        key=lambda rec: (
+            _FASTA_CALL_TIER_PRIORITY.get(rec.call_tier, 8),
+            -int(rec.contig_len_bp),
+            rec.contig_id,
+        )
+    )
+
     chunks: list[str] = []
-    for rec in records:
-        if not _is_viral_or_pathogen_contig(rec):
-            continue
+    for rec in eligible:
         seq = _extract_contig_sequence(rec, contigs_by_id)
         if not seq:
             continue
@@ -2109,10 +2132,13 @@ def run_consensus(
             conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
 
         # 8. Wildlife Divergent Viral Hallmark Promotion (T1-F5-04)
+        # Guard root 10239 (Viruses) from nr-only promotion without viral CDD hallmarks
+        # so uncharacterized phage fragments hitting nr alone do not inflate viral alerts.
         strong_viral_nr = (
             p_nr is not None
             and p_nr.kingdom_group == KingdomGroup.VIRUSES
             and p_nr.best_bitscore >= cfg.chimera_min_bitscore
+            and (final_taxid != 10239 or has_viral_hallmark)
         )
         higher_viral_ranks = {
             "realm",
@@ -2605,6 +2631,8 @@ def run_consensus(
             distinct_kmers = int(row["distinct_kmer_positions"])
             kmer_bins = int(row["read_dispersion_kmer_bins"])
             verified = bool(row["verified_by_alignment"])
+            raw_sampled = row.get("reads_sampled_for_verify")
+            n_sampled_u = int(raw_sampled) if raw_sampled is not None else 0
             raw_rpm_val = float(row["rpm_total_reads"])
             if (
                 read_pairs < 0
@@ -2633,16 +2661,22 @@ def run_consensus(
                 and kmer_bins >= cfg.unassembled_dispersion_bins_min
             )
             tier1_alert = (matched_wl_u is not None) and verified and dispersed
+            ver_reads = read_pairs if verified else 0
+            attr_reads = read_pairs if verified else 0
+            attr_rpm = round(rpm_val, 4) if verified else 0.0
 
-            # Check if an assembled CLEAN call already exists for this taxon (mate-exclusive add)
+            # Check if an assembled CLEAN call already exists for this taxon (mate-exclusive add).
+            # Never add unverified Kraken2 reads/RPM onto an assembled CLEAN call or flip it to mixed.
             existing_clean_key = (res_tid, unres_key_u, QuarantineStatus.CLEAN)
             if existing_clean_key in taxon_calls_map and taxon_calls_map[
                 existing_clean_key
             ].assembly_status in {"assembled", "mixed"}:
+                if not verified:
+                    continue
                 existing = taxon_calls_map[existing_clean_key]
-                existing.unassembled_verified_reads += read_pairs if verified else 0
-                existing.total_reads_attributed += read_pairs
-                existing.rpm_total_reads = round(existing.rpm_total_reads + rpm_val, 4)
+                existing.unassembled_verified_reads += ver_reads
+                existing.total_reads_attributed += attr_reads
+                existing.rpm_total_reads = round(existing.rpm_total_reads + attr_rpm, 4)
                 existing.assembly_status = "mixed"
                 existing.distinct_kmer_positions = max(
                     existing.distinct_kmer_positions or 0, distinct_kmers
@@ -2666,12 +2700,30 @@ def run_consensus(
             u_trace: list[str] = []
             clin_flag: str | None = None
 
-            if not dispersed:
+            if not verified:
+                # Quarantine unverified / BLASTn-disproved Kraken2 ghost taxa out of CLEAN calls
+                # with 0 attributed reads and 0.0 RPM so they never pollute clean detections.
+                unver_warn = (
+                    "UNVERIFIED_KMER_DISPROVED"
+                    if n_sampled_u > 0
+                    else "UNVERIFIED_KMER_NOT_SAMPLED"
+                )
+                if not dispersed:
+                    u_conf = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+                    u_quarantine = QuarantineStatus.CLONAL_STACK_ARTIFACT
+                    u_warnings.extend(["CLONAL_UNASSEMBLED_STACK", unver_warn])
+                    u_trace.extend(["CLONAL_STACK_REJECTED", "UNVERIFIED_KMER_QUARANTINED"])
+                else:
+                    u_conf = ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND
+                    u_quarantine = QuarantineStatus.DB_CONTAMINANT_OR_REPEAT
+                    u_warnings.append(unver_warn)
+                    u_trace.append("UNVERIFIED_KMER_QUARANTINED")
+            elif not dispersed:
                 u_conf = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
                 u_quarantine = QuarantineStatus.CLONAL_STACK_ARTIFACT
                 u_warnings.append("CLONAL_UNASSEMBLED_STACK")
                 u_trace.append("CLONAL_STACK_REJECTED")
-            elif verified and mode == RunMode.CLINICAL and specimen_class == SpecimenClass.STERILE:
+            elif mode == RunMode.CLINICAL and specimen_class == SpecimenClass.STERILE:
                 u_quarantine = QuarantineStatus.CLEAN
                 u_warnings.append("dispersed_genomic_reads")
                 if read_pairs >= cfg.unassembled_probable_min_pairs:
@@ -2692,8 +2744,7 @@ def run_consensus(
                 if dispersed:
                     u_warnings.append("dispersed_genomic_reads")
                 if (
-                    verified
-                    and dispersed
+                    dispersed
                     and tier1_alert
                     and matched_wl_u is not None
                     and read_pairs >= cfg.unassembled_trace_min_pairs
@@ -2704,9 +2755,9 @@ def run_consensus(
             target_key = (res_tid, unres_key_u, u_quarantine)
             if target_key in taxon_calls_map:
                 existing = taxon_calls_map[target_key]
-                existing.unassembled_verified_reads += read_pairs if verified else 0
-                existing.total_reads_attributed += read_pairs
-                existing.rpm_total_reads = round(existing.rpm_total_reads + rpm_val, 4)
+                existing.unassembled_verified_reads += ver_reads
+                existing.total_reads_attributed += attr_reads
+                existing.rpm_total_reads = round(existing.rpm_total_reads + attr_rpm, 4)
                 existing.distinct_kmer_positions = max(
                     existing.distinct_kmer_positions or 0, distinct_kmers
                 )
@@ -2755,10 +2806,10 @@ def run_consensus(
                 quarantine_status=u_quarantine,
                 evidence_basis=ev_basis,
                 assembly_status="unassembled_read_rescue",
-                unassembled_verified_reads=read_pairs if verified else 0,
+                unassembled_verified_reads=ver_reads,
                 distinct_kmer_positions=distinct_kmers,
-                total_reads_attributed=read_pairs,
-                rpm_total_reads=round(rpm_val, 4),
+                total_reads_attributed=attr_reads,
+                rpm_total_reads=attr_rpm,
                 clinical_context_flag=clin_flag,
                 is_tier1_alert=tier1_alert,
                 is_curated_pathogen=tier1_alert,

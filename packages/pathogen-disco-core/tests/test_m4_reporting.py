@@ -1753,3 +1753,236 @@ def test_kpi2_tier1_alert_host_mixed_tab_routing_and_funnel_typography(tmp_path:
     assert calls_by_tid[28450]["tab"] == 2
     assert calls_by_tid[9606]["tab"] == 3
     assert calls_by_tid[816]["tab"] == 3
+
+
+def test_round2_p1_p2_html_js_tab_gating_quarantine_focus_cohort_kpi_and_hero(
+    tmp_path: Path,
+) -> None:
+    """R2 P1 #6/#7 & P2: tab=3 unasm gating, quarantined focusTaxon, Cohort KPI #2, Hero spotlight & chimera TaxID."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required to test sample_report.js DOM behavior"
+
+    sid = "S_R2_HTML"
+    # 1. Mixed commensal in Tab 4 (assigned_tab == 3) -> MUST NOT carry obj["unasm"] = True
+    commensal_mixed = TaxonSummaryCall(
+        sample_id=sid,
+        taxid=816,
+        scientific_name="Bacteroides",
+        rank="genus",
+        kingdom_group=KingdomGroup.BACTERIA,
+        confidence_tier=ConfidenceTier.MODERATE_CONFIDENCE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        assembly_status="mixed",
+        clinical_context_flag="COMMENSAL_FLORA",
+        n_contigs=2,
+        total_assembled_bp=1200,
+        unassembled_verified_reads=40,
+        total_reads_attributed=120,
+        rpm_total_reads=80.0,
+        mode=RunMode.CLINICAL,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+    # 2. Unassembled-only viral alert with n_contigs=0 and rank="none" -> Hero shows "Unassembled read rescue" + "Inspect Evidence"
+    unasm_virus = TaxonSummaryCall(
+        sample_id=sid,
+        taxid=694006,
+        scientific_name="Rousettus bat coronavirus HKU9",
+        rank="none",
+        kingdom_group=KingdomGroup.VIRUSES,
+        confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+        assembly_status="unassembled_read_rescue",
+        n_contigs=0,
+        total_assembled_bp=0,
+        unassembled_verified_reads=5,
+        total_reads_attributed=5,
+        rpm_total_reads=2.5,
+        is_tier1_alert=True,
+        is_curated_pathogen=True,
+        warnings=["HIGH_CONSEQUENCE_TRACE_ALERT"],
+        decision_trace=["TIER1_ALERT:11118"],
+        mode=RunMode.WILDLIFE,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+    # 3. Quarantined-only virus (EVE) -> excluded from Cohort KPI #2; reachable via focusTaxon('#taxon=999111')
+    eve_virus = TaxonSummaryCall(
+        sample_id=sid,
+        taxid=999111,
+        scientific_name="Endogenous bat retrovirus",
+        rank="species",
+        kingdom_group=KingdomGroup.VIRUSES,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.EVE_ARTIFACT,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=600,
+        total_reads_attributed=25,
+        rpm_total_reads=12.5,
+        mode=RunMode.WILDLIFE,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+    # 4. Quarantined chimeric split parent -> TaxID cell renders "— (Chimera)", never "ACTIVE:Chimeric Contig (Split)"
+    chimera_call = TaxonSummaryCall(
+        sample_id=sid,
+        taxid=None,
+        unresolved_taxid_key="ACTIVE:Chimeric Contig (Split)",
+        scientific_name="Chimeric Contig (Split)",
+        rank="none",
+        kingdom_group=KingdomGroup.UNCLASSIFIED,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.CHIMERIC_SPLIT_QUARANTINE,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=1500,
+        total_reads_attributed=30,
+        rpm_total_reads=15.0,
+        mode=RunMode.WILDLIFE,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+
+    tax_path = _write_json(
+        tmp_path / f"{sid}.taxon_summary.json",
+        [
+            commensal_mixed.model_dump(mode="json"),
+            unasm_virus.model_dump(mode="json"),
+            eve_virus.model_dump(mode="json"),
+            chimera_call.model_dump(mode="json"),
+        ],
+    )
+    ctg_path = _write_json(tmp_path / f"{sid}.contig_calls.json", [])
+    arts = run_report(
+        taxon_summary_paths=[tax_path],
+        contig_decision_paths=[ctg_path],
+        out_dir=tmp_path / "report_r2",
+    )
+    sample_html = Path(arts[f"{sid}_html"]).read_text(encoding="utf-8")
+    cohort_html = Path(arts["cohort_report_html"]).read_text(encoding="utf-8")
+
+    # P1 #6: Tab 4 (index 3) commensal mixed call does NOT get unasm=True
+    pd_data = _extract_pd_json(sample_html, "pd-data")
+    by_tid = {c.get("tid"): c for c in pd_data["calls"]}
+    assert by_tid[816]["tab"] == 3
+    assert "unasm" not in by_tid[816]
+    assert by_tid[694006].get("unasm") is True
+
+    # P2 Hero Spotlight: no literal '<div class="muted">none</div>' and uses 'Inspect Evidence' for 0-contig virus
+    hero_block = sample_html.split("Hero Viral Discovery Spotlight", 1)[1].split("</section>", 1)[0]
+    assert '<div class="muted">none</div>' not in hero_block
+    assert "Unassembled read rescue" in hero_block
+    assert ">Inspect Evidence<" in hero_block
+    assert ">Inspect Contigs<" not in hero_block
+
+    # P2 SSR Quarantine table: renders '— (Chimera)' instead of raw 'ACTIVE:Chimeric Contig (Split)'
+    ssr_quar = sample_html.split('<div id="pd-ssr-quar">', 1)[1].split("</div>", 1)[0]
+    assert "— (Chimera)" in ssr_quar
+    assert "ACTIVE:Chimeric Contig (Split)" not in ssr_quar
+
+    # P2 Cohort KPI #2: counts ONLY the 1 clean virus (694006), NOT the quarantined EVE virus (999111)
+    assert (
+        '<div class="pd-kpi-title">2. Viral Taxa &amp; Tier-1</div>\n      <div class="pd-kpi-val">1</div>'
+        in cohort_html
+    )
+
+    # P1 #7: Node.js DOM test of focusTaxon() on quarantined #taxon=999111 opening <details class="audit-drawer">
+    sample_js_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "pathogen_disco"
+        / "reporting"
+        / "templates"
+        / "sample_report.js"
+    )
+    harness = tmp_path / "r2_quar_focus.mjs"
+    harness.write_text(
+        """
+import fs from "node:fs";
+import assert from "node:assert";
+
+function makeNode(tag, id = "") {
+  const node = {
+    tagName: tag.toUpperCase(),
+    id,
+    className: "",
+    textContent: "",
+    open: false,
+    attrs: {},
+    children: [],
+    listeners: {},
+    scrolled: false,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    appendChild(child) { this.children.push(child); return child; },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    },
+    get firstChild() { return this.children[0] || null; },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    scrollIntoView() { this.scrolled = true; },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        if (!n || !n.children) return;
+        for (const c of n.children) {
+          if (sel === "tr[data-taxon-key]" && c.tagName === "TR" && c.attrs && c.attrs["data-taxon-key"]) {
+            out.push(c);
+          }
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  };
+  return node;
+}
+
+const auditDrawer = makeNode("details");
+auditDrawer.className = "audit-drawer";
+const nodes = {
+  "pd-data": Object.assign(makeNode("script", "pd-data"), { textContent: process.argv[2] }),
+  "pd-tabs": makeNode("div", "pd-tabs"),
+  "pd-toolbar": makeNode("div", "pd-toolbar"),
+  "pd-table-wrap": makeNode("div", "pd-table-wrap"),
+  "pd-audit-wrap": makeNode("div", "pd-audit-wrap"),
+  "pd-coi-table-wrap": makeNode("div", "pd-coi-table-wrap")
+};
+global.document = {
+  readyState: "complete",
+  body: makeNode("body", "body"),
+  createElement(tag) { return makeNode(tag); },
+  createTextNode(t) { return { textContent: String(t), children: [] }; },
+  getElementById(id) { return nodes[id] || null; },
+  querySelector(sel) { return sel === "details.audit-drawer" ? auditDrawer : null; },
+  querySelectorAll() { return []; },
+  addEventListener() {}
+};
+global.window = {
+  location: { hash: "#taxon=999111" },
+  addEventListener() {},
+  print() {}
+};
+
+eval(fs.readFileSync(process.argv[3], "utf8"));
+
+assert.strictEqual(auditDrawer.open, true, "Expected details.audit-drawer to open for quarantined #taxon=999111");
+const qTbl = nodes["pd-audit-wrap"].children[0];
+const qBody = qTbl.children[1];
+const qRow = qBody.children.find(tr => tr.getAttribute && tr.getAttribute("data-taxon-key") === "T:999111");
+assert(qRow && qRow.scrolled, "Expected quarantined row to be located and scrolled into view");
+assert(qBody.children.some(tr => tr.className.includes("pd-drill-row")), "Expected quarantined drill-down row expanded");
+const chimeraRow = qBody.children.find(tr => tr.children && tr.children[1] && tr.children[1].textContent === "Chimeric Contig (Split)");
+assert(chimeraRow && chimeraRow.children[2].textContent === "— (Chimera)", "Expected chimera TaxID cell to render '— (Chimera)'");
+""",
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [node_bin, str(harness), json.dumps(pd_data), str(sample_js_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, f"Node DOM test failed:\nSTDOUT: {run.stdout}\nSTDERR: {run.stderr}"

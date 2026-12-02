@@ -1678,12 +1678,42 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
         'if [ "${MOCK_OOM:-0}" = "1" ]; then exit 137; fi\n'
         'out_sam=""\n'
         'while [ $# -gt 0 ]; do if [ "$1" = "-S" ]; then out_sam="$2"; shift 2; else shift 1; fi; done\n'
-        'printf "@HD\\tVN:1.6\\nreadA\\t99\\tchr1\\t10\\t60\\t50M\\t=\\t60\\t100\\t*\\t*\\n" > "${out_sam}"\n',
+        'SEQ100="$(python3 -c \'print("A"*100)\')"\n'
+        'QUAL100="$(python3 -c \'print("I"*100)\')"\n'
+        '{\n'
+        '  printf "@HD\\tVN:1.6\\n"\n'
+        '  printf "readGood\\t99\\tchr1\\t10\\t42\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:2\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readGood\\t147\\tchr1\\t110\\t42\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:1\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readBadNM\\t99\\tchr1\\t10\\t42\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:6\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readBadNM\\t147\\tchr1\\t110\\t42\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readLowMapq\\t99\\tchr1\\t10\\t10\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readLowMapq\\t147\\tchr1\\t110\\t10\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readNotProper\\t65\\tchr1\\t10\\t42\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
+        '  printf "readNotProper\\t129\\tchr1\\t110\\t42\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
+        '} > "${out_sam}"\n',
         encoding="utf-8",
     )
     (bin_dir / "samtools").write_text(
-        "#!/usr/bin/env bash\n"
-        'if [ "$1" = "view" ]; then shift; while [[ "$1" == -* ]]; do if [ "$1" = "-F" ]; then shift 2; else shift 1; fi; done; grep -v "^@" "$1" || true; fi\n',
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if not args or args[0] != 'view':\n"
+        "    sys.exit(0)\n"
+        "req_f, excl_F, min_q = 0, 0, 0\n"
+        "sam_path = ''\n"
+        "i = 1\n"
+        "while i < len(args):\n"
+        "    if args[i] == '-f': req_f = int(args[i+1]); i += 2\n"
+        "    elif args[i] == '-F': excl_F = int(args[i+1]); i += 2\n"
+        "    elif args[i] == '-q': min_q = int(args[i+1]); i += 2\n"
+        "    elif args[i].startswith('-'): i += 1\n"
+        "    else: sam_path = args[i]; i += 1\n"
+        "for ln in open(sam_path, encoding='utf-8'):\n"
+        "    if ln.startswith('@') or not ln.strip(): continue\n"
+        "    cols = ln.rstrip('\\n').split('\\t')\n"
+        "    fl, mq = int(cols[1]), int(cols[4])\n"
+        "    if (fl & req_f) != req_f or (fl & excl_F) != 0 or mq < min_q: continue\n"
+        "    sys.stdout.write(ln)\n",
         encoding="utf-8",
     )
     (bin_dir / "pigz").write_text(
@@ -1696,6 +1726,11 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
 
     fq1 = write_valid_fastq_gz(tmp_path / "w_R1.fastq.gz", "w1")
     fq2 = write_valid_fastq_gz(tmp_path / "w_R2.fastq.gz", "w1")
+    fastp_json = tmp_path / "BAT1_fastp.json"
+    fastp_json.write_text(
+        json.dumps({"summary": {"before_filtering": {"total_reads": 2000}}}),
+        encoding="utf-8",
+    )
     human_prefix = tmp_path / "Homo_sapiens_masked"
     (tmp_path / "Homo_sapiens_masked.1.bt2").write_bytes(b"BT2")
 
@@ -1708,7 +1743,7 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
                 "workflow {",
                 "    def meta = [id: 'BAT1', mode: 'wildlife', input_type: 'rna']",
                 f"    def mmap = [hosts: [Homo_sapiens: [host_taxid: 9606, hostile_masked_bowtie2_prefix: '{human_prefix}']]]",
-                f"    WILDLIFE_HANDLER_CHECK(Channel.of(tuple(meta, file('{fq1}'), file('{fq2}'))), Channel.value('sha1'), Channel.value(mmap))",
+                f"    WILDLIFE_HANDLER_CHECK(Channel.of(tuple(meta, file('{fq1}'), file('{fq2}'), file('{fastp_json}'))), Channel.value('sha1'), Channel.value(mmap))",
                 "}",
             ]
         )
@@ -1727,8 +1762,10 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
     assert ok_proc.returncode == 0, f"WILDLIFE_HANDLER_CHECK failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
     rpm_files = list((tmp_path / "work_ok").rglob("BAT1_handler_rpm.json"))
     assert rpm_files
-    rpm_val = json.loads(rpm_files[0].read_text(encoding="utf-8"))["human_handler_reads_rpm"]
-    assert rpm_val > 0.0, rpm_val
+    rpm_payload = json.loads(rpm_files[0].read_text(encoding="utf-8"))
+    assert rpm_payload["human_handler_read_pairs"] == 1, rpm_payload
+    assert rpm_payload["denominator_raw_read_pairs"] == 1000, rpm_payload
+    assert abs(rpm_payload["human_handler_reads_rpm"] - 1000.0) < 1e-3, rpm_payload
 
     oom_proc = subprocess.run(
         ["nextflow", "-log", str(tmp_path / "nf_oom.log"), "run", str(probe_nf), "-w", str(tmp_path / "work_oom")],
@@ -1856,6 +1893,7 @@ def test_t5_24_adaptive_scatter_and_unassembled_verify_wiring(tmp_path: Path) ->
                 "params.cdd_min_chunks = 1",
                 "params.cdd_max_chunks = 2",
                 "params.unasm_verify_max_reads = 5000",
+                "params.unasm_verify_dc_megablast = false",
                 "params.unasm_verify_dmnd_fallback = false",
                 "params.blast_evalue = '1e-5'",
             ]
@@ -1896,3 +1934,96 @@ def test_t5_24_adaptive_scatter_and_unassembled_verify_wiring(tmp_path: Path) ->
         check=False,
     )
     assert oom_proc.returncode != 0, "UNASSEMBLED_KMER must propagate kraken2 OOM 137"
+
+
+def test_t5_25_ribodetector_dynamic_read_length_pe100_plain_and_clamp(tmp_path: Path) -> None:
+    """T5-25: RRNA_DEPLETE_RIBODETECTOR auto-detects PE100/.gz/plain read length, clamps >=50, and falls back to 150."""
+    import gzip as _gz
+
+    bin_dir = tmp_path / "mock_bin"
+    bin_dir.mkdir()
+    captured_log = tmp_path / "ribodetector_calls.log"
+
+    (bin_dir / "ribodetector_cpu").write_text(
+        "#!/usr/bin/env python3\n"
+        "import gzip, sys\n"
+        "args = sys.argv[1:]\n"
+        "rlen = args[args.index('-l') + 1]\n"
+        "r_idx = args.index('-r')\n"
+        "o_idx = args.index('-o')\n"
+        "r1_out, r2_out = args[r_idx + 1], args[r_idx + 2]\n"
+        "o1_out, o2_out = args[o_idx + 1], args[o_idx + 2]\n"
+        f"with open({str(captured_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(f'{o1_out}:{rlen}\\n')\n"
+        "rec = '@r1\\n' + ('ACGT' * 25) + '\\n+\\n' + ('I' * 100) + '\\n'\n"
+        "for p in (r1_out, r2_out, o1_out, o2_out):\n"
+        "    with gzip.open(p, 'wt', encoding='utf-8') as gz_fh:\n"
+        "        gz_fh.write(rec)\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "pigz").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-dc" ]; then python3 -c "import gzip, sys; sys.stdout.write(gzip.open(sys.argv[1], \'rt\').read())" "$2"; fi\n',
+        encoding="utf-8",
+    )
+    for tool in ("ribodetector_cpu", "pigz"):
+        (bin_dir / tool).chmod(0o755)
+
+    # Case 1: gzipped PE100 post-fastp reads (96 bp + 100 bp -> rounded mean 98)
+    pe100_r1 = tmp_path / "pe100_R1.fastq.gz"
+    pe100_r2 = tmp_path / "pe100_R2.fastq.gz"
+    with _gz.open(pe100_r1, "wt", encoding="utf-8") as h1, _gz.open(pe100_r2, "wt", encoding="utf-8") as h2:
+        h1.write(f"@r1\n{'A' * 96}\n+\n{'I' * 96}\n@r2\n{'C' * 100}\n+\n{'I' * 100}\n")
+        h2.write(f"@r1\n{'G' * 96}\n+\n{'I' * 96}\n@r2\n{'T' * 100}\n+\n{'I' * 100}\n")
+
+    # Case 2: plain (uncompressed) ultra-short 30 bp reads -> clamped to 50
+    short_r1 = tmp_path / "short_R1.fastq"
+    short_r2 = tmp_path / "short_R2.fastq"
+    short_r1.write_text(f"@s1\n{'A' * 30}\n+\n{'I' * 30}\n", encoding="utf-8")
+    short_r2.write_text(f"@s1\n{'T' * 30}\n+\n{'I' * 30}\n", encoding="utf-8")
+
+    # Case 3: empty gzipped FASTQ -> fallback 150
+    empty_r1 = tmp_path / "empty_R1.fastq.gz"
+    empty_r2 = tmp_path / "empty_R2.fastq.gz"
+    with _gz.open(empty_r1, "wt", encoding="utf-8") as h1, _gz.open(empty_r2, "wt", encoding="utf-8") as h2:
+        h1.write("")
+        h2.write("")
+
+    probe_nf = tmp_path / "probe_ribo.nf"
+    probe_nf.write_text(
+        "\n".join(
+            [
+                "nextflow.enable.dsl = 2",
+                f"include {{ RRNA_DEPLETE_RIBODETECTOR }} from '{REPO_ROOT}/modules/local/rrna_deplete_ribodetector'",
+                "workflow {",
+                "    def ch = Channel.of(",
+                f"        tuple([id: 'PE100', mode: 'clinical', input_type: 'rna'], file('{pe100_r1}'), file('{pe100_r2}')),",
+                f"        tuple([id: 'SHORT', mode: 'clinical', input_type: 'rna'], file('{short_r1}'), file('{short_r2}')),",
+                f"        tuple([id: 'EMPTY', mode: 'clinical', input_type: 'rna'], file('{empty_r1}'), file('{empty_r2}'))",
+                "    )",
+                "    RRNA_DEPLETE_RIBODETECTOR(ch, Channel.value('sha1'), Channel.value([:]))",
+                "}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["nextflow", "-log", str(tmp_path / "nf_ribo.log"), "run", str(probe_nf), "-w", str(tmp_path / "work_ribo")],
+        cwd=str(tmp_path),
+        env=_base_env({"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"RRNA_DEPLETE_RIBODETECTOR probe failed:\n{proc.stdout}\n{proc.stderr}"
+
+    seen = dict(
+        line.split(":", 1)
+        for line in captured_log.read_text(encoding="utf-8").splitlines()
+        if ":" in line
+    )
+    assert seen["PE100_nonrrna_R1.fastq.gz"] == "98", seen
+    assert seen["SHORT_nonrrna_R1.fastq.gz"] == "50", seen
+    assert seen["EMPTY_nonrrna_R1.fastq.gz"] == "150", seen

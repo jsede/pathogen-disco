@@ -19,7 +19,10 @@ process UNASSEMBLED_VERIFY {
     script:
     def taxdump_dir = manifest_map?.taxonomy?.ncbi_taxdump?.path ?: ''
     def nt_prefix = manifest_map?.databases?.blast_core_nt?.db_prefix ?: ''
+    def viral_nt_prefix = manifest_map?.databases?.blast_viral_nt?.db_prefix ?: ''
     def dmnd_db = manifest_map?.databases?.diamond_nr?.path ?: ''
+    def dc_megablast_flag = params.containsKey('unasm_verify_dc_megablast') ? params.unasm_verify_dc_megablast : false
+    def dmnd_fallback_flag = params.containsKey('unasm_verify_dmnd_fallback') ? params.unasm_verify_dmnd_fallback : false
     """
     set -euo pipefail
     TAXDUMP_ARGS=()
@@ -33,8 +36,10 @@ process UNASSEMBLED_VERIFY {
         --candidates-fa "${candidates_fa}" \\
         \${TAXDUMP_ARGS[@]+"\${TAXDUMP_ARGS[@]}"} \\
         --nt-prefix "${nt_prefix}" \\
+        --viral-nt-prefix "${viral_nt_prefix}" \\
+        --unasm_verify_dc_megablast "${dc_megablast_flag}" \\
         --dmnd-db "${dmnd_db}" \\
-        --unasm_verify_dmnd_fallback "${params.unasm_verify_dmnd_fallback}" \\
+        --unasm_verify_dmnd_fallback "${dmnd_fallback_flag}" \\
         --threads ${task.cpus} \\
         --evalue ${params.blast_evalue} \\
         --out "${meta.id}.unassembled_evidence.tsv"

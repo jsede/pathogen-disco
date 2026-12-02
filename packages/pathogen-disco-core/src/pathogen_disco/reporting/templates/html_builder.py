@@ -349,6 +349,7 @@ def _encode_call_record(
     if not taxon_flags and call.flags:
         taxon_flags = list(call.flags)
 
+    assigned_tab = -1 if is_quarantined else _assign_sample_tab(call)
     obj: dict[str, Any] = {
         "k": _taxon_key_str(call),
         "name": call.scientific_name,
@@ -366,7 +367,7 @@ def _encode_call_record(
         if math.isfinite(call.rpm_total_reads)
         else 0.0,
         "udom": int(call.total_unique_domains or len(call.hallmark_domains)),
-        "tab": -1 if is_quarantined else _assign_sample_tab(call),
+        "tab": assigned_tab,
     }
     if call.taxid is not None:
         obj["tid"] = int(call.taxid)
@@ -406,7 +407,7 @@ def _encode_call_record(
         obj["cur"] = True
     if call.reported_as_pathogen:
         obj["rap"] = True
-    if not is_quarantined and _is_unassembled_or_trace(call):
+    if not is_quarantined and assigned_tab != 3 and _is_unassembled_or_trace(call):
         obj["unasm"] = True
     if taxon_flags:
         obj["tk"] = idx.intern_many("tk", taxon_flags)
@@ -498,6 +499,14 @@ def _encode_contig_record(
     return obj
 
 
+def _format_taxid_cell(taxid: int | None, unresolved_key: str | None) -> str:
+    if taxid is not None:
+        return str(taxid)
+    if unresolved_key and "chimeric" in unresolved_key.lower():
+        return "— (Chimera)"
+    return unresolved_key or "—"
+
+
 def _render_ssr_table(calls: Sequence[TaxonSummaryCall], *, quarantined: bool = False) -> str:
     rows: list[str] = []
     for c in calls:
@@ -514,7 +523,7 @@ def _render_ssr_table(calls: Sequence[TaxonSummaryCall], *, quarantined: bool = 
         rows.append(
             "<tr>"
             f"<td>{_esc(c.scientific_name)}{subg}{ref}</td>"
-            f"<td>{_esc(c.taxid if c.taxid is not None else c.unresolved_taxid_key)}</td>"
+            f"<td>{_esc(_format_taxid_cell(c.taxid, c.unresolved_taxid_key))}</td>"
             f"<td>{_esc(c.call_tier)}</td>"
             f"{donor}"
             f"<td>{_esc(doms)}</td>"
@@ -705,26 +714,32 @@ def render_sample_html(
         for c in hero_viruses:
             tkey = _taxon_key_str(c)
             subg_txt = f" ({_esc(c.subgenus)})" if c.subgenus else ""
+            fallback_sub = (
+                c.ictv_binomial
+                or (c.rank if c.rank and c.rank.strip().lower() != "none" else None)
+                or ("Unassembled read rescue" if c.n_contigs == 0 else "")
+            )
             ref_txt = (
                 f"{c.top_reference_accession} — {_truncate_desc(c.top_reference_title or '')}"
                 if c.top_reference_accession
-                else (c.ictv_binomial or c.rank)
+                else fallback_sub
             )
             dom_badges = "".join(
                 f'<span class="pd-dom-badge">{_esc(d)}</span>' for d in c.hallmark_domains[:3]
             )
+            inspect_lbl = "Inspect Contigs" if c.n_contigs > 0 else "Inspect Evidence"
             v_cards.append(
                 '<div class="pd-hero-card">'
                 '<div class="pd-hero-head">'
                 f'<span class="pd-hero-name">{_esc(c.scientific_name)}{subg_txt}</span>'
                 f'<span class="badge">{_esc(c.call_tier)}</span>'
                 "</div>"
-                f'<div class="muted">{_esc(ref_txt)}</div>'
-                f'<div class="pd-hero-metrics">{_esc(c.n_contigs)} contigs | '
+                + (f'<div class="muted">{_esc(ref_txt)}</div>' if ref_txt else "")
+                + f'<div class="pd-hero-metrics">{_esc(c.n_contigs)} contigs | '
                 f"{_esc(_fmt_int(c.total_assembled_bp))} bp | {_esc(_fmt_int(c.total_reads_attributed))} reads | "
                 f"{_esc(_fmt_num(c.rpm_total_reads))} RPM</div>"
                 + (f'<div class="pd-dom-list">{dom_badges}</div>' if dom_badges else "")
-                + f'<button type="button" class="pd-btn pd-btn-sm pd-btn-primary" data-focus-taxon="{_esc(tkey)}">Inspect Contigs</button>'
+                + f'<button type="button" class="pd-btn pd-btn-sm pd-btn-primary" data-focus-taxon="{_esc(tkey)}">{inspect_lbl}</button>'
                 "</div>"
             )
         spotlight_parts.append(
@@ -1060,7 +1075,16 @@ def render_cohort_html(
             "</div>"
         )
 
-    total_viruses = sum(1 for t in taxa_records if t.get("kg") == "viruses")
+    total_viruses = sum(
+        1
+        for t in taxa_records
+        if t.get("kg") == "viruses"
+        and (
+            int(t["n_clean"]) > 0
+            if "n_clean" in t
+            else int(t.get("n_pos", 0)) > int(t.get("n_quar", 0))
+        )
+    )
     total_t1 = sum(int(s.get("n_t1") or 0) for s in sample_records)
     total_path = sum(int(s.get("n_path") or 0) for s in sample_records)
     ribo_fails = sum(1 for s in sample_records if s.get("ribo_s") == "FAIL")
