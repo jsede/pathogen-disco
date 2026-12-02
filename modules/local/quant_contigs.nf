@@ -40,8 +40,8 @@ process QUANT_CONTIGS {
         samtools index "${meta.id}.contigs.bam"
     else
         bowtie2-build --threads ${task.cpus} "${contigs_fa}" contigs_idx
-        bowtie2 -p ${task.cpus} -x contigs_idx -1 "${r1}" -2 "${r2}" -S contigs.sam 2> quant_bt2.log
-        samtools sort -@ ${task.cpus} -o "${meta.id}.contigs.bam" contigs.sam
+        bowtie2 -p ${task.cpus} -x contigs_idx -1 "${r1}" -2 "${r2}" 2> quant_bt2.log \\
+            | samtools sort -@ ${task.cpus} -o "${meta.id}.contigs.bam" -
         samtools index "${meta.id}.contigs.bam"
         samtools idxstats "${meta.id}.contigs.bam" > idxstats.tsv
         samtools depth -aa "${meta.id}.contigs.bam" > depth.tsv

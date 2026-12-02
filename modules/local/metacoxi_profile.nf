@@ -26,12 +26,14 @@ process METACOXI_PROFILE {
             -p ${task.cpus} \\
             --local \\
             --sensitive \\
+            --no-unal \\
             -x "${mc_prefix}" \\
             -1 "${r1}" \\
             -2 "${r2}" \\
-            -S metacoxi.sam 2> metacoxi_bt2.log
-        samtools view -@ ${task.cpus} -bS -F 4 metacoxi.sam > metacoxi.bam
+            2> metacoxi_bt2.log \\
+            | samtools view -@ ${task.cpus} -b -F 4 -o metacoxi.bam -
         pileup.sh -Xmx${bbmap_xmx_mb}m in=metacoxi.bam out=metacoxi.raw.pileup.tsv overwrite=true
+        rm -f metacoxi.bam
         awk -F'\\t' 'NR==1 || (\$7+\$8)>0' metacoxi.raw.pileup.tsv > "${meta.id}_metacoxi.pileup.tsv"
         rm -f metacoxi.raw.pileup.tsv
     else

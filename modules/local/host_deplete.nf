@@ -58,10 +58,11 @@ process HOST_DEPLETE {
         -x "${host_prefix}" \\
         -1 "${r1}" \\
         -2 "${r2}" \\
-        -S host_raw.sam 2> host_bt2.log
+        2> host_bt2.log \\
+        | samtools view -@ ${task.cpus} -b -o host_raw.bam -
 
-    samtools view -@ ${task.cpus} -bS host_raw.sam > host_raw.bam
     samtools collate -@ ${task.cpus} -o host_collated.bam host_raw.bam collate_tmp
+    rm -f host_raw.bam
 
     filter_host_bam.py \\
         --in-bam host_collated.bam \\
@@ -69,15 +70,19 @@ process HOST_DEPLETE {
         --out-host-bam host_aligned.bam \\
         --out-nonhost-bam nonhost_raw.bam \\
         --threads ${task.cpus}
+    rm -f host_collated.bam
 
     samtools sort -@ ${task.cpus} -o host_sorted.bam host_aligned.bam
+    rm -f host_aligned.bam
     pileup.sh -Xmx${bbmap_xmx_mb}m in=host_sorted.bam out="${meta.id}_host.pileup.tsv" overwrite=true
+    rm -f host_sorted.bam
 
     samtools collate -@ ${task.cpus} -u -O nonhost_raw.bam nonhost_col_tmp | \\
         samtools fastq -@ ${task.cpus} -F 256 \\
             -1 "${meta.id}_hostdep_R1.fastq.gz" \\
             -2 "${meta.id}_hostdep_R2.fastq.gz" \\
             -0 /dev/null -s /dev/null -n
+    rm -f nonhost_raw.bam
 
     NH_LINES=\$(pigz -dc "${meta.id}_hostdep_R1.fastq.gz" | wc -l)
     NH_PAIRS=\$(( NH_LINES / 4 ))

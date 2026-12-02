@@ -54,18 +54,20 @@ process WILDLIFE_HANDLER_CHECK {
     HANDLER_RPM="0.0"
 
     if [ "\${NH_PAIRS}" -gt 0 ]; then
-        bowtie2 \\
+        # Require proper pairs (-f 2), primary mapped (-F 2308), MAPQ >= 20 (-q 20),
+        # and edit distance NM <= 3% of read length on both mates to prevent conserved
+        # non-human mammalian exon/rRNA cross-mapping from inflating handler RPM.
+        # Stream directly to samtools/awk (no uncompressed handler.sam written to JobFS).
+        HUMAN_PAIRS=\$(bowtie2 \\
             -p ${task.cpus} \\
             --very-sensitive \\
             --no-unal \\
             -x "${human_prefix}" \\
             -1 "${r1}" \\
             -2 "${r2}" \\
-            -S handler.sam 2> handler_bt2.log
-        # Require proper pairs (-f 2), primary mapped (-F 2308), MAPQ >= 20 (-q 20),
-        # and edit distance NM <= 3% of read length on both mates to prevent conserved
-        # non-human mammalian exon/rRNA cross-mapping from inflating handler RPM.
-        HUMAN_PAIRS=\$(samtools view -f 2 -F 2308 -q 20 handler.sam | awk '
+            2> handler_bt2.log \\
+            | samtools view -f 2 -F 2308 -q 20 - \\
+            | awk '
             {
                 seqlen = length(\$10)
                 if (seqlen == 0 || \$10 == "*") next

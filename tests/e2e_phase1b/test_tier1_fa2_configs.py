@@ -83,6 +83,13 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
     unasm_verify_cfg = process_cfg["withName:UNASSEMBLED_VERIFY"]
     assert "72.GB" in str(unasm_verify_cfg.get("memory"))
     assert "3.h" in str(unasm_verify_cfg.get("time"))
+    metacoxi_cfg = process_cfg["withName:METACOXI_PROFILE"]
+    assert metacoxi_cfg.get("cpus") == 8
+    assert "64.GB" in str(metacoxi_cfg.get("memory"))
+    mc_jobfs_gb = parse_nf_memory_gb((metacoxi_cfg.get("ext") or {}).get("jobfs"))
+    assert mc_jobfs_gb is not None and abs(mc_jobfs_gb - 40.0) < 1e-3, (
+        f"Expected METACOXI_PROFILE ext.jobfs == 40.GB, got {(metacoxi_cfg.get('ext') or {}).get('jobfs')!r}"
+    )
     assert params_cfg.get("unasm_verify_max_reads") == 5000
     assert params_cfg.get("unasm_verify_dc_megablast") is False
     assert params_cfg.get("unasm_verify_dmnd_fallback") is False

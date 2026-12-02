@@ -1545,17 +1545,28 @@ def test_t5_22_host_deplete_bt2l_bbmap_xmx_and_metacoxi_filter(tmp_path: Path) -
     args_log = tmp_path / "tool_args.log"
     (bin_dir / "bowtie2").write_text(
         "#!/usr/bin/env bash\n"
+        f'echo "BT2_ARGS=$*" >> "{args_log}"\n'
         'out_sam=""\n'
         'while [ $# -gt 0 ]; do\n'
         '  if [ "$1" = "-S" ]; then out_sam="$2"; shift 2; else shift 1; fi\n'
         'done\n'
-        'printf "@HD\\tVN:1.6\\n@SQ\\tSN:chr1\\tLN:1000\\n" > "${out_sam}"\n',
+        'if [ -n "${out_sam}" ]; then\n'
+        '  printf "@HD\\tVN:1.6\\n@SQ\\tSN:chr1\\tLN:1000\\n" > "${out_sam}"\n'
+        'else\n'
+        '  printf "@HD\\tVN:1.6\\n@SQ\\tSN:chr1\\tLN:1000\\n"\n'
+        'fi\n',
         encoding="utf-8",
     )
     (bin_dir / "samtools").write_text(
         "#!/usr/bin/env bash\n"
         'cmd="$1"; shift\n'
-        'if [ "$cmd" = "view" ]; then echo "MOCKBAM"; exit 0; fi\n'
+        'if [ "$cmd" = "view" ]; then\n'
+        '  out_o=""\n'
+        '  while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out_o="$2"; shift 2; else shift 1; fi; done\n'
+        '  cat >/dev/null || true\n'
+        '  if [ -n "$out_o" ]; then echo "MOCKBAM" > "$out_o"; else echo "MOCKBAM"; fi\n'
+        '  exit 0\n'
+        'fi\n'
         'if [ "$cmd" = "collate" ]; then\n'
         '  out_o=""\n'
         '  while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out_o="$2"; shift 2; else shift 1; fi; done\n'
@@ -1648,6 +1659,11 @@ def test_t5_22_host_deplete_bt2l_bbmap_xmx_and_metacoxi_filter(tmp_path: Path) -
     assert ok_proc.returncode == 0, f"HOST_DEPLETE(.1.bt2l) / METACOXI failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
     log_txt = args_log.read_text(encoding="utf-8")
     assert "-Xmx5734m" in log_txt, f"Expected -Xmx5734m (70% of 8 GB) on pileup.sh, got:\n{log_txt}"
+    assert any(
+        ln.startswith("BT2_ARGS=") and "--no-unal" in ln and str(mc_prefix) in ln
+        for ln in log_txt.splitlines()
+    ), f"Expected METACOXI_PROFILE bowtie2 to pass --no-unal without -S, got:\n{log_txt}"
+    assert not list((tmp_path / "work_ok").rglob("*.sam")), "Aligners must stream directly without writing .sam files to JobFS"
     mc_pileups = list((tmp_path / "work_ok").rglob("S1_metacoxi.pileup.tsv"))
     assert mc_pileups, "Missing S1_metacoxi.pileup.tsv"
     mc_text = mc_pileups[0].read_text(encoding="utf-8")
@@ -1680,7 +1696,7 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
         'while [ $# -gt 0 ]; do if [ "$1" = "-S" ]; then out_sam="$2"; shift 2; else shift 1; fi; done\n'
         'SEQ100="$(python3 -c \'print("A"*100)\')"\n'
         'QUAL100="$(python3 -c \'print("I"*100)\')"\n'
-        '{\n'
+        'emit_sam() {\n'
         '  printf "@HD\\tVN:1.6\\n"\n'
         '  printf "readGood\\t99\\tchr1\\t10\\t42\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:2\\n" "$SEQ100" "$QUAL100"\n'
         '  printf "readGood\\t147\\tchr1\\t110\\t42\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:1\\n" "$SEQ100" "$QUAL100"\n'
@@ -1690,7 +1706,8 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
         '  printf "readLowMapq\\t147\\tchr1\\t110\\t10\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
         '  printf "readNotProper\\t65\\tchr1\\t10\\t42\\t100M\\t=\\t110\\t200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
         '  printf "readNotProper\\t129\\tchr1\\t110\\t42\\t100M\\t=\\t10\\t-200\\t%s\\t%s\\tNM:i:0\\n" "$SEQ100" "$QUAL100"\n'
-        '} > "${out_sam}"\n',
+        '}\n'
+        'if [ -n "${out_sam}" ]; then emit_sam > "${out_sam}"; else emit_sam; fi\n',
         encoding="utf-8",
     )
     (bin_dir / "samtools").write_text(
@@ -1700,15 +1717,17 @@ def test_t5_23_wildlife_handler_bowtie2_and_oom_propagation(tmp_path: Path) -> N
         "if not args or args[0] != 'view':\n"
         "    sys.exit(0)\n"
         "req_f, excl_F, min_q = 0, 0, 0\n"
-        "sam_path = ''\n"
+        "sam_path = '-'\n"
         "i = 1\n"
         "while i < len(args):\n"
         "    if args[i] == '-f': req_f = int(args[i+1]); i += 2\n"
         "    elif args[i] == '-F': excl_F = int(args[i+1]); i += 2\n"
         "    elif args[i] == '-q': min_q = int(args[i+1]); i += 2\n"
+        "    elif args[i] == '-': sam_path = '-'; i += 1\n"
         "    elif args[i].startswith('-'): i += 1\n"
         "    else: sam_path = args[i]; i += 1\n"
-        "for ln in open(sam_path, encoding='utf-8'):\n"
+        "fh = sys.stdin if sam_path == '-' else open(sam_path, encoding='utf-8')\n"
+        "for ln in fh:\n"
         "    if ln.startswith('@') or not ln.strip(): continue\n"
         "    cols = ln.rstrip('\\n').split('\\t')\n"
         "    fl, mq = int(cols[1]), int(cols[4])\n"

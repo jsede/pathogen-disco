@@ -17,13 +17,14 @@ process SPIKEIN_SCREEN {
     """
     set -euo pipefail
     if [ -n "${spike_prefix}" ] && [ -e "${spike_prefix}.1.bt2" ]; then
-        bowtie2 -p ${task.cpus} --very-sensitive -x "${spike_prefix}" -1 "${r1}" -2 "${r2}" -S spike.sam 2> spike_bt2.log
-        samtools view -@ ${task.cpus} -bS spike.sam > spike.bam
+        bowtie2 -p ${task.cpus} --very-sensitive -x "${spike_prefix}" -1 "${r1}" -2 "${r2}" 2> spike_bt2.log \\
+            | samtools view -@ ${task.cpus} -b -o spike.bam -
         PHIX_READS=\$(samtools view -c -F 4 spike.bam || echo 0)
         samtools fastq -@ ${task.cpus} -f 12 -F 256 \\
             -1 "${meta.id}_nospike_R1.fastq.gz" \\
             -2 "${meta.id}_nospike_R2.fastq.gz" \\
             -0 /dev/null -s /dev/null -n spike.bam
+        rm -f spike.bam
         printf '{"phix_removed": %s, "ercc_removed": 0}\\n' "\${PHIX_READS}" > "${meta.id}_spikein_counts.json"
     else
         cp -L "${r1}" "${meta.id}_nospike_R1.fastq.gz"
