@@ -23,14 +23,15 @@ process RDNA_TAG {
     OUT="${meta.id}.rdna_tags.tsv"
     printf "contig_id\\tmarker_type\\taligned_bp\\tcontig_cov_frac\\tpident\\n" > "\${OUT}"
 
-    if [ -s "${contigs_fa}" ]; then
+    if [ -s "${contigs_fa}" ] && grep -q '^>' "${contigs_fa}"; then
         : > barrnap.gff
         KINGDOMS="bac euk"
-        if barrnap --help 2>&1 | grep -qw "mito"; then
+        BARRNAP_HELP="\$(barrnap --help 2>&1 || true)"
+        if printf '%s\\n' "\${BARRNAP_HELP}" | grep -qw "mito"; then
             KINGDOMS="\${KINGDOMS} mito"
         fi
         for kdom in \${KINGDOMS}; do
-            barrnap --kingdom "\${kdom}" --reject 0.10 --threads ${task.cpus} --outseq /dev/null "${contigs_fa}" > "barrnap.\${kdom}.gff" 2>/dev/null || true
+            barrnap --kingdom "\${kdom}" --threads ${task.cpus} --outseq /dev/null "${contigs_fa}" > "barrnap.\${kdom}.gff"
             if [ -s "barrnap.\${kdom}.gff" ]; then
                 gawk -F'\\t' -v kdom="\${kdom}" '!/^#/ && NF >= 9 { print \$0 "\\t" kdom }' "barrnap.\${kdom}.gff" >> barrnap.gff
             fi

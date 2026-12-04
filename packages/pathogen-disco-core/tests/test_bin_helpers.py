@@ -468,7 +468,7 @@ def _write_exec(path: Path, text: str) -> None:
 
 
 def test_verify_unassembled_species_unique_top_band_and_tier1_gate(tmp_path: Path) -> None:
-    """verify_unassembled.py passes -max_target_seqs 25, rejects cellular congener ties, preserves conspecific strains, enforces >=3/0.50/3 Tier-1 gate, and narrows Phenuiviridae."""
+    """verify_unassembled.py passes -max_target_seqs 100, rejects cellular congener ties, preserves conspecific strains, enforces >=3/0.50/3 Tier-1 gate, and narrows Phenuiviridae."""
     from tests.e2e.conftest import write_taxdump
 
     from pathogen_disco.schemas import read_unassembled_evidence
@@ -630,7 +630,7 @@ for i in range(4):
     )
 
     logged_args = blast_args_log.read_text(encoding="utf-8")
-    assert "-max_target_seqs 25" in logged_args
+    assert "-max_target_seqs 100" in logged_args
 
     df = read_unassembled_evidence(out_tsv)
     by_tid = {int(r["taxid"]): r for r in df.iter_rows(named=True)}
@@ -661,6 +661,160 @@ for i in range(4):
     assert by_tid[2034157]["is_tier1_alert"] is False
     assert by_tid[11585]["verified_by_alignment"] is True
     assert by_tid[11585]["is_tier1_alert"] is True
+
+
+def test_verify_unassembled_synthetic_construct_tie_and_strict_best_guard(tmp_path: Path) -> None:
+    """Synthetic/artificial taxids (32630/81077/28384 & descendants) do not disqualify viral ties, but strictly-best synthetic hits never promote."""
+    from tests.e2e.conftest import write_taxdump
+
+    from pathogen_disco.schemas import read_unassembled_evidence
+
+    verify_script = BIN_DIR / "verify_unassembled.py"
+    td = write_taxdump(
+        tmp_path / "td",
+        nodes=[
+            (1, 1, "no rank"),
+            (10239, 1, "acellular root"),
+            (2731341, 10239, "realm"),
+            (10292, 2731341, "family"),
+            (10358, 10292, "genus"),
+            (3050295, 10358, "species"),  # HCMV
+            (10359, 3050295, "strain"),  # HHV-5 strain
+            (28384, 1, "no rank"),  # other sequences
+            (81077, 28384, "no rank"),  # artificial sequences
+            (32630, 81077, "species"),  # synthetic construct
+            (999001, 32630, "no rank"),  # synthetic BAC descendant
+            (999002, 81077, "no rank"),  # artificial descendant
+            (999003, 28384, "no rank"),  # other-sequences vector descendant
+            (131567, 1, "cellular root"),
+            (9606, 131567, "species"),  # Homo sapiens
+            (1639, 131567, "species"),  # Listeria monocytogenes
+            (1642, 131567, "species"),  # Listeria innocua
+        ],
+        names=[
+            (1, "root", "scientific name"),
+            (10239, "Viruses", "scientific name"),
+            (2731341, "Duplodnaviria", "scientific name"),
+            (10292, "Orthoherpesviridae", "scientific name"),
+            (10358, "Cytomegalovirus", "scientific name"),
+            (3050295, "Cytomegalovirus humanbeta5", "scientific name"),
+            (10359, "Human betaherpesvirus 5", "scientific name"),
+            (28384, "other sequences", "scientific name"),
+            (81077, "artificial sequences", "scientific name"),
+            (32630, "synthetic construct", "scientific name"),
+            (999001, "HCMV BAC synthetic clone", "scientific name"),
+            (999002, "artificial cloning vector", "scientific name"),
+            (999003, "unclassified vector sequence", "scientific name"),
+            (131567, "cellular organisms", "scientific name"),
+            (9606, "Homo sapiens", "scientific name"),
+            (1639, "Listeria monocytogenes", "scientific name"),
+            (1642, "Listeria innocua", "scientific name"),
+        ],
+    )
+
+    nt_dir = tmp_path / "nt"
+    nt_dir.mkdir()
+    (nt_dir / "core_nt.nal").write_text("TITLE core_nt\n", encoding="utf-8")
+
+    # 3050295 has 9 sampled reads:
+    #   r0: tied 10359 (185.0) + 32630 (185.0)                     -> PASS (1)
+    #   r1: multi-taxid 10359;32630 (185.0)                        -> PASS (2)
+    #   r2: tied 10359 (185.0) + 999001 (descendant of 32630)      -> PASS (3)
+    #   r3: tied 10359 (185.0) + 999002 (descendant of 81077)      -> PASS (4)
+    #   r4: tied 10359 (185.0) + 999003 (descendant of 28384)      -> PASS (5)
+    #   r5: strictly-best 32630 ONLY (200.0)                       -> REJECT
+    #   r6: strictly-best 32630 (200.0) > 10359 (170.0, <top_band) -> REJECT
+    #   r7: strictly-best 32630 (200.0) > 10359 (199.0, in band)   -> REJECT
+    #   r8: tied 10359 (185.0) + genuine cellular 9606 (185.0)     -> REJECT
+    # 1639 has 2 sampled reads:
+    #   l0: tied 1639 (185.0) + 32630 (185.0)                      -> PASS (1)
+    #   l1: tied 1639 (185.0) + 1642 congener (185.0)              -> REJECT
+    cand_tsv = tmp_path / "cand.tsv"
+    cand_tsv.write_text(
+        "\n".join(
+            [
+                "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\treads_sampled_for_verify\tmean_k2_conf\tpriority_tier\tis_tier1_candidate",
+                "3050295\tCytomegalovirus humanbeta5\t10\t200\t8\t10.0\t9\t0.9\t1\tfalse",
+                "1639\tListeria monocytogenes\t5\t100\t4\t5.0\t2\t0.9\t1\ttrue",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    fa_lines: list[str] = []
+    for i in range(9):
+        fa_lines.extend([f">hcmv_{i}|k2_taxid=3050295|k2_conf=0.90", "ACGT" * 25])
+    for i in range(2):
+        fa_lines.extend([f">lm_{i}|k2_taxid=1639|k2_conf=0.90", "TGCA" * 25])
+    cand_fa = tmp_path / "cand.fa"
+    cand_fa.write_text("\n".join(fa_lines) + "\n", encoding="utf-8")
+
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    _write_exec(
+        mock_bin / "blastn",
+        """#!/usr/bin/env python3
+print("hcmv_0|k2_taxid=3050295|k2_conf=0.90\\t10359\\t100.0\\t1e-40\\t185.0")
+print("hcmv_0|k2_taxid=3050295|k2_conf=0.90\\t32630\\t100.0\\t1e-40\\t185.0")
+print("hcmv_1|k2_taxid=3050295|k2_conf=0.90\\t10359;32630\\t100.0\\t1e-40\\t185.0")
+print("hcmv_2|k2_taxid=3050295|k2_conf=0.90\\t10359\\t100.0\\t1e-40\\t185.0")
+print("hcmv_2|k2_taxid=3050295|k2_conf=0.90\\t999001\\t100.0\\t1e-40\\t185.0")
+print("hcmv_3|k2_taxid=3050295|k2_conf=0.90\\t10359\\t100.0\\t1e-40\\t185.0")
+print("hcmv_3|k2_taxid=3050295|k2_conf=0.90\\t999002\\t100.0\\t1e-40\\t185.0")
+print("hcmv_4|k2_taxid=3050295|k2_conf=0.90\\t10359\\t100.0\\t1e-40\\t185.0")
+print("hcmv_4|k2_taxid=3050295|k2_conf=0.90\\t999003\\t100.0\\t1e-40\\t185.0")
+print("hcmv_5|k2_taxid=3050295|k2_conf=0.90\\t32630\\t100.0\\t1e-45\\t200.0")
+print("hcmv_6|k2_taxid=3050295|k2_conf=0.90\\t32630\\t100.0\\t1e-45\\t200.0")
+print("hcmv_6|k2_taxid=3050295|k2_conf=0.90\\t10359\\t94.0\\t1e-35\\t170.0")
+print("hcmv_7|k2_taxid=3050295|k2_conf=0.90\\t32630\\t100.0\\t1e-45\\t200.0")
+print("hcmv_7|k2_taxid=3050295|k2_conf=0.90\\t10359\\t99.5\\t1e-44\\t199.0")
+print("hcmv_8|k2_taxid=3050295|k2_conf=0.90\\t10359\\t100.0\\t1e-40\\t185.0")
+print("hcmv_8|k2_taxid=3050295|k2_conf=0.90\\t9606\\t100.0\\t1e-40\\t185.0")
+print("lm_0|k2_taxid=1639|k2_conf=0.90\\t1639\\t100.0\\t1e-40\\t185.0")
+print("lm_0|k2_taxid=1639|k2_conf=0.90\\t32630\\t100.0\\t1e-40\\t185.0")
+print("lm_1|k2_taxid=1639|k2_conf=0.90\\t1639\\t100.0\\t1e-40\\t185.0")
+print("lm_1|k2_taxid=1639|k2_conf=0.90\\t1642\\t100.0\\t1e-40\\t185.0")
+""",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+    out_tsv = tmp_path / "ev_synth.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(verify_script),
+            "--sample-id",
+            "S_SYNTH",
+            "--candidates-tsv",
+            str(cand_tsv),
+            "--candidates-fa",
+            str(cand_fa),
+            "--taxdump-dir",
+            str(td),
+            "--nt-prefix",
+            str(nt_dir / "core_nt"),
+            "--out",
+            str(out_tsv),
+        ],
+        env=env,
+        check=True,
+    )
+
+    df = read_unassembled_evidence(out_tsv)
+    by_tid = {int(r["taxid"]): r for r in df.iter_rows(named=True)}
+
+    # Exactly 5/9 HCMV reads pass (r0..r4); r5..r7 (strictly-best 32630) and r8 (9606 cellular tie) rejected
+    assert by_tid[3050295]["reads_aligned"] == 9
+    assert by_tid[3050295]["reads_taxon_confirmed"] == 5
+    assert by_tid[3050295]["verified_by_alignment"] is True
+    assert by_tid[3050295]["verified_fraction"] == pytest.approx(5 / 9, abs=1e-4)
+
+    # Exactly 1/2 L. monocytogenes reads pass (l0 tied with 32630 passes; l1 tied with 1642 rejected)
+    assert by_tid[1639]["reads_aligned"] == 2
+    assert by_tid[1639]["reads_taxon_confirmed"] == 1
+    assert by_tid[1639]["verified_by_alignment"] is True
 
 
 def test_select_unasm_verify_reads_nonviral_tier1_floor(tmp_path: Path) -> None:

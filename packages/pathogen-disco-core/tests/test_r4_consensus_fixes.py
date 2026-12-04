@@ -1918,7 +1918,7 @@ def test_p1_8_short_cap_curated_decoupling_viral_rescue_and_phage_suppression(
 
 
 def test_p2_17b_manifest_phenuiviridae_narrowing_and_nf_wrappers() -> None:
-    """Watchlist replaces Phenuiviridae (1980418) with 11584/2733256/11589 (59 entries); rdna_tag.nf uses --reject 0.10 and consensus.nf falls back to conf/contaminant_blocklist.tsv."""
+    """Watchlist replaces Phenuiviridae (1980418) with 11584/2733256/11589 (59 entries); rdna_tag.nf fails loudly without --reject 0.10, unassembled_verify.nf passes --max-target-seqs 100, and consensus.nf falls back to conf/contaminant_blocklist.tsv."""
     entries = default_tier1_watchlist_entries()
     assert len(entries) == 59
     tids = {e.taxid for e in entries}
@@ -1933,7 +1933,13 @@ def test_p2_17b_manifest_phenuiviridae_narrowing_and_nf_wrappers() -> None:
         assert {11584, 2733256, 11589}.issubset(manifest.tier1_watchlist.taxids)
 
     rdna_nf = (REPO_ROOT / "modules" / "local" / "rdna_tag.nf").read_text(encoding="utf-8")
-    assert "--reject 0.10" in rdna_nf
+    assert "--reject" not in rdna_nf
+    assert "2>/dev/null || true" not in rdna_nf
+
+    unasm_nf = (REPO_ROOT / "modules" / "local" / "unassembled_verify.nf").read_text(
+        encoding="utf-8"
+    )
+    assert "--max-target-seqs 100" in unasm_nf
 
     cons_nf = (REPO_ROOT / "modules" / "local" / "consensus.nf").read_text(encoding="utf-8")
     assert cons_nf.count("${projectDir}/conf/contaminant_blocklist.tsv") >= 2
@@ -2781,8 +2787,8 @@ def test_r4_corroborated_euk_parasite_excludes_rrna_top_dominant_and_weak_nr_onl
     assert "UNCORROBORATED_NT_ONLY_PARASITE_CAP" in by_b["c_naeg_short"].decision_trace
 
 
-def test_r4_verify_unassembled_stage3_diamond_max_target_seqs_25(tmp_path: Path) -> None:
-    """verify_unassembled.py passes --max-target-seqs 25 in Stage 3 diamond blastx fallback."""
+def test_r4_verify_unassembled_stage3_diamond_max_target_seqs_100(tmp_path: Path) -> None:
+    """verify_unassembled.py passes --max-target-seqs 100 in Stage 3 diamond blastx fallback."""
     import os
     import subprocess
     import sys
@@ -2857,4 +2863,4 @@ for i in range(3):
         check=True,
     )
     logged = dmnd_args_log.read_text(encoding="utf-8")
-    assert "--max-target-seqs 25" in logged
+    assert "--max-target-seqs 100" in logged

@@ -121,7 +121,7 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
     )
 
     assert params_cfg.get("blast_target_bp") == 4000000
-    assert params_cfg.get("blast_max_chunks") == 6
+    assert params_cfg.get("blast_max_chunks") == 10
     assert params_cfg.get("diamond_blastp_target_records") == 100000
     assert params_cfg.get("diamond_blastp_max_chunks") == 2
     assert params_cfg.get("diamond_blastx_target_records") == 25000
@@ -129,6 +129,17 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
     assert params_cfg.get("unasm_verify_max_reads") == 5000
     assert params_cfg.get("unasm_verify_dc_megablast") is False
     assert params_cfg.get("unasm_verify_dmnd_fallback") is False
+    assert params_cfg.get("container_tag") == "2.0.0"
+    assert params_cfg.get("core_container_tag") == "2.0.1"
+    for core_sel in ("withLabel:container_core", "withLabel:process_consensus", "withLabel:process_batch_qc"):
+        assert str((process_cfg.get(core_sel) or {}).get("container") or "").endswith(
+            "/pathogen-disco-core:2.0.1"
+        ), f"Expected {core_sel} container to use core_container_tag 2.0.1, got {process_cfg.get(core_sel)!r}"
+    for bio_role in ("qc", "assemble", "kmer", "rrna", "align"):
+        bio_sel = f"withLabel:container_{bio_role}"
+        assert str((process_cfg.get(bio_sel) or {}).get("container") or "").endswith(
+            f"/pathogen-disco-{bio_role}:2.0.0"
+        ), f"Expected {bio_sel} container to stay on container_tag 2.0.0, got {process_cfg.get(bio_sel)!r}"
 
     base_config_path = REPO_ROOT / "conf" / "base.config"
     assert base_config_path.exists(), f"Missing {base_config_path}"
@@ -172,7 +183,7 @@ def test_t1_fa2_04_gadi_executor_cache_scratch_and_no_dup_dash_p(tmp_path: Path)
     env_cfg = cfg.get("env", {})
 
     assert params_cfg.get("gadi_queue_standard") == "normalbw"
-    assert params_cfg.get("gadi_queue_rrna") == "normalsr"
+    assert params_cfg.get("gadi_queue_rrna") == "normalbw"
     assert exec_cfg.get("queueSize") == 200
     assert exec_cfg.get("submitRateLimit") == "30/1min"
     assert "PBS_JOBFS" in str(sing_cfg.get("envWhitelist") or "")

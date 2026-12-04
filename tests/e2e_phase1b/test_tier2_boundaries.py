@@ -183,7 +183,7 @@ def test_t2_fa1_05_wildlife_mode_skips_hprc_depletion_tasks(tmp_path: Path) -> N
 
 
 def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
-    """T2-FA2-01: Gadi routes <=250.GB to normalbw, OOM >250.GB to hugemem, non-OOM 255 keeps normalbw, and RRNA_DEPLETE_RIBODETECTOR routes to normalsr."""
+    """T2-FA2-01: Gadi routes <=250.GB to normalbw, OOM >250.GB to hugemem, non-OOM 255 keeps normalbw, and RRNA_DEPLETE_RIBODETECTOR defaults to normalbw via gadi_queue_rrna (CLI opt-in to normalsr)."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     params = cfg.get("params", {})
     thresh_gb = parse_nf_memory_gb(params.get("gadi_highmem_thresh"))
@@ -191,7 +191,7 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
         f"Expected gadi_highmem_thresh == 250.GB, got {params.get('gadi_highmem_thresh')!r}"
     )
     assert params.get("gadi_queue_standard") == "normalbw"
-    assert params.get("gadi_queue_rrna") == "normalsr"
+    assert params.get("gadi_queue_rrna") == "normalbw"
 
     process_cfg = cfg.get("process", {})
     diamond_mem_raw = (process_cfg.get("withLabel:process_diamond_chunk") or {}).get("memory")
@@ -337,6 +337,7 @@ def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path)
 
     # Live Nextflow runtime retry probe:
     # - 255 retries without scaling memory/time
+    # - 143 (PBS walltime SIGTERM) scales time ONLY without scaling memory
     # - 137 scales memory/time
     # - 137 -> 255 retains scaled memory/time across non-OOM 255
     rt_dir = tmp_path / "retry_probe"
@@ -350,6 +351,13 @@ def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path)
             "    \"\"\"\n"
             "    echo \"R255:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
             "    if [ ${task.attempt} -eq 1 ]; then exit 255; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_143 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R143:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 143; fi\n"
             "    \"\"\"\n"
             "}\n"
             "process P_RETRY_137 {\n"
@@ -369,6 +377,7 @@ def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path)
             "}\n"
             "workflow {\n"
             "    P_RETRY_255()\n"
+            "    P_RETRY_143()\n"
             "    P_RETRY_137()\n"
             "    P_RETRY_137_255()\n"
             "}\n"
@@ -416,6 +425,8 @@ def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path)
     by_key = {f"{ln.split(':')[0]}:{ln.split(':')[1]}": (int(ln.split(':')[2]), int(ln.split(':')[3])) for ln in log_lines}
     assert by_key["R255:1"] == (4, 60)
     assert by_key["R255:2"] == (4, 60), f"255 must not scale RAM/time: {by_key}"
+    assert by_key["R143:1"] == (4, 60)
+    assert by_key["R143:2"] == (4, 120), f"143 must scale time ONLY (not RAM): {by_key}"
     assert by_key["R137:1"] == (4, 60)
     assert by_key["R137:2"] == (8, 120), f"137 must scale RAM/time: {by_key}"
     assert by_key["RMIX:1"] == (4, 60)
@@ -602,8 +613,43 @@ def test_t2_fa2_05_gadi_singularity_binds_cover_all_storage_roots(tmp_path: Path
         assert cont_opts.get(pname) == "NONE", (
             f"Expected no /g/data/xb25 bind on {pname}, got {cont_opts.get(pname)!r}"
         )
-    assert queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalsr", queues
+    assert queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalbw", queues
     assert queues.get("HOST_DEPLETE") == "normalbw", queues
+
+    # Verify --gadi_queue_rrna normalsr CLI opt-in routes RRNA_DEPLETE_RIBODETECTOR to normalsr
+    nf_optin = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf_optin.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "--gadi_queue_rrna",
+            "normalsr",
+            "-w",
+            str(rt_dir / "work_optin"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_optin.returncode == 0, f"normalsr opt-in probe failed:\n{nf_optin.stdout}\n{nf_optin.stderr}"
+    optin_queues: dict[str, str] = {}
+    for line in nf_optin.stdout.splitlines():
+        if line.startswith("QUEUE:"):
+            k, v = line[len("QUEUE:") :].split("=", 1)
+            optin_queues[k.strip()] = v.strip()
+    assert optin_queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalsr", optin_queues
+    assert optin_queues.get("HOST_DEPLETE") == "normalbw", optin_queues
 
 
 def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Path) -> None:

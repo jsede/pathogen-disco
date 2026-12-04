@@ -39,6 +39,14 @@ _VIRAL_REALM_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_SYNTHETIC_OR_ARTIFICIAL_TAXIDS: frozenset[int] = frozenset(
+    {
+        28384,  # other sequences
+        32630,  # synthetic construct
+        81077,  # artificial sequences
+    }
+)
+
 _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
     {
         # Viral high-consequence families/genera/species (canonical manifest watchlist + legacy TaxIDs)
@@ -290,6 +298,15 @@ def _is_viral_taxid(taxid: int, taxdump: _MiniTaxDump) -> bool:
     return False
 
 
+def _is_synthetic_or_artificial_taxid(taxid: int, taxdump: _MiniTaxDump) -> bool:
+    """Return True when taxid is synthetic/artificial (32630, 81077, 28384) or a descendant."""
+    res_tid = taxdump.resolve(taxid)
+    if taxid in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS or res_tid in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS:
+        return True
+    ancs = taxdump.ancestors(res_tid)
+    return any(anc in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS for anc in ancs)
+
+
 def _is_stage2_eligible(
     taxid: int,
     taxdump: _MiniTaxDump,
@@ -460,6 +477,8 @@ def _has_competing_cellular_taxon(
         res_h = taxdump.resolve(raw_h)
         if res_h == res_cand or raw_h == cand_tid:
             continue
+        if _is_synthetic_or_artificial_taxid(res_h, taxdump):
+            continue
         if taxdump.is_loaded:
             if taxdump.is_descendant(res_h, res_cand):
                 continue
@@ -508,13 +527,26 @@ def _select_confirmed_query_hits(
         comp_thresh = competitor_tie_frac * b_max_q
         cand_is_viral = _is_viral_taxid(hit_cand_tid, taxdump)
 
+        # If the strictly-best bitscore is achieved exclusively by synthetic/artificial
+        # constructs (e.g., cloning vector / plasmid backbone beating any natural hit),
+        # never promote the read even when a target hit falls inside top_band_frac.
+        max_hits = [item for item in q_hits if item[3] >= b_max_q]
+        if max_hits and all(
+            bool(staxid_list)
+            and all(_is_synthetic_or_artificial_taxid(raw_h, taxdump) for raw_h in staxid_list)
+            for staxid_list, _pident, _evalue, _bitscore, _evalue_str in max_hits
+        ):
+            continue
+
         competing_tie = False
         for staxid_list, _pident, _evalue, bitscore, _evalue_str in q_hits:
             if bitscore < comp_thresh:
                 continue
             if cand_is_viral:
                 if _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump) is None and any(
-                    not _is_viral_taxid(raw_h, taxdump) for raw_h in staxid_list
+                    not _is_viral_taxid(raw_h, taxdump)
+                    and not _is_synthetic_or_artificial_taxid(raw_h, taxdump)
+                    for raw_h in staxid_list
                 ):
                     competing_tie = True
                     break
@@ -618,6 +650,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Minimum bitscore fraction of per-read b_max for a competing taxon tie to reject confirmation",
     )
     parser.add_argument("--threads", type=int, default=4, help="CPU threads")
+    parser.add_argument(
+        "--max-target-seqs",
+        type=int,
+        default=100,
+        help="Maximum target sequences per query read for BLAST/DIAMOND verification (default: 100)",
+    )
     parser.add_argument("--evalue", default="1e-5", help="Alignment E-value threshold")
     parser.add_argument("--stub", action="store_true", help="Run in stub mode")
     return parser.parse_args(argv)
@@ -754,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
     dmnd_path = Path(args.dmnd_db.strip()) if args.dmnd_db.strip() else None
     has_dmnd = dmnd_enabled and dmnd_path is not None and dmnd_path.is_file()
 
+    max_target_seqs_str = str(max(1, args.max_target_seqs))
     stage1_confirmed_taxa: set[int] = set()
     if has_nt:
         blast_ran = True
@@ -769,7 +808,7 @@ def main(argv: list[str] | None = None) -> int:
                 "-max_hsps",
                 "1",
                 "-max_target_seqs",
-                "25",
+                max_target_seqs_str,
                 "-evalue",
                 str(args.evalue),
                 "-num_threads",
@@ -844,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
                         "-max_hsps",
                         "1",
                         "-max_target_seqs",
-                        "25",
+                        max_target_seqs_str,
                         "-evalue",
                         str(args.evalue),
                         "-num_threads",
@@ -892,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--query",
                         str(dmnd_fa),
                         "--max-target-seqs",
-                        "25",
+                        max_target_seqs_str,
                         "--evalue",
                         str(args.evalue),
                         "--threads",
