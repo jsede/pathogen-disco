@@ -55,8 +55,55 @@ VECTOR_TITLE_RE = re.compile(
 
 SPIKEIN_TAXIDS: frozenset[int] = frozenset({10847, 2844188})
 SYNTHETIC_TAXIDS: frozenset[int] = frozenset({32630, 81077, 28384})
-SPIKEIN_ACC_RE = re.compile(r"(?:^|\|)(?:NC_001422(?:\.\d+)?|ERCC[-_]\d+)", re.IGNORECASE)
-SPIKEIN_TITLE_RE = re.compile(r"\b(?:phix\s*174|ercc[-_\s]?\d+|spike-?in)\b", re.IGNORECASE)
+SPIKEIN_ACC_RE = re.compile(r"(?:^|\|)(?:NC_001422(?:\.\d+)?|ERCC[-_]\d{4,})", re.IGNORECASE)
+SPIKEIN_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"phix\s*174"
+    r"|ercc[-_]0*\d{4,}"
+    r"|ercc[-_\s]+\d+\s+(?:control|rna|spike-?in)"
+    r"|ercc\s+(?:control|rna|spike-?in)"
+    r"|(?:rna|external\s+rna|microarray)\s+spike-?in"
+    r"|spike-?in\s+(?:control|microarray|rna)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACC_DB_PREFIXES: frozenset[str] = frozenset(
+    {"GI", "EMB", "GB", "DBJ", "REF", "TPG", "TPE", "TPD", "PIR", "SP", "TR", "GNL", "LCL", "PRF", "PDB", "BBA"}
+)
+_ACC_VERSION_RE = re.compile(r"^([A-Z0-9_]{4,})\.\d+$")
+
+
+def accession_tokens(raw: str) -> set[str]:
+    """Extract normalized accession tokens (handling pipe-delimited BLAST sseqids & versionless stems)."""
+    cleaned = raw.strip().upper()
+    if not cleaned:
+        return set()
+    tokens: set[str] = {cleaned}
+    for part in cleaned.split("|"):
+        tok = part.strip()
+        if not tok or tok in _ACC_DB_PREFIXES or tok.isdigit():
+            continue
+        tokens.add(tok)
+        ver_match = _ACC_VERSION_RE.match(tok)
+        if ver_match is not None:
+            tokens.add(ver_match.group(1))
+    return tokens
+
+
+def normalize_blocked_accessions(raw_accessions: Sequence[str] | frozenset[str] | set[str]) -> frozenset[str]:
+    """Expand raw blocklist accessions into normalized match tokens."""
+    out: set[str] = set()
+    for acc in raw_accessions:
+        out.update(accession_tokens(str(acc)))
+    return frozenset(out)
+
+
+def hit_matches_blocklist(sseqid: str, blocked_tokens: frozenset[str]) -> bool:
+    """Return True if any normalized token of sseqid is present in blocked_tokens."""
+    if not blocked_tokens:
+        return False
+    return bool(accession_tokens(sseqid) & blocked_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,6 +530,14 @@ def _resolve_vector_hit_taxid(
     return (vec_tid, vec_name)
 
 
+def _is_spikein_hit(hit: MergedHit) -> bool:
+    return (
+        bool(SPIKEIN_ACC_RE.search(hit.sseqid))
+        or any(t in SPIKEIN_TAXIDS for t in hit.parsed_taxids)
+        or bool(SPIKEIN_TITLE_RE.search(hit.stitle))
+    )
+
+
 def check_pre_quarantine(
     contig_hits: Sequence[MergedHit],
     *,
@@ -494,23 +549,35 @@ def check_pre_quarantine(
     if not contig_hits and not has_univec_hit:
         return (None, None, None)
 
-    for hit in contig_hits:
-        is_phix_or_ercc_acc = bool(SPIKEIN_ACC_RE.search(hit.sseqid))
-        is_phix_taxid = any(t in SPIKEIN_TAXIDS for t in hit.parsed_taxids)
-        is_spike_title = bool(SPIKEIN_TITLE_RE.search(hit.stitle))
-        if (
-            is_phix_or_ercc_acc or is_phix_taxid or is_spike_title
-        ) and hit.pident >= config.spikein_min_pident:
-            rep_tid = next((t for t in hit.parsed_taxids if t in SPIKEIN_TAXIDS), None)
-            if rep_tid is None and hit.parsed_taxids:
-                rep_tid, _ = resolve_taxid(hit.parsed_taxids[0], taxdump)
-            rep_name = name_of(rep_tid, taxdump) if rep_tid is not None else "PhiX174/ERCC spike-in"
-            return ("spikein", rep_tid, rep_name)
-
     nt_hits = [h for h in contig_hits if h.modality == "nt"]
     nr_hits = [h for h in contig_hits if h.modality == "nr"]
     other_hits = [h for h in contig_hits if h.modality not in {"nt", "nr"}]
     active_hits = nt_hits if nt_hits else (nr_hits if nr_hits else other_hits)
+
+    if active_hits:
+        b_max_active = max(h.S_nr for h in active_hits)
+        has_natural_protect_spikein = any(
+            bool(h.parsed_taxids)
+            and not _is_spikein_hit(h)
+            and not _is_synthetic_or_vector_hit(h, taxdump)
+            and h.S_nr >= config.synthetic_natural_protect_frac * b_max_active
+            for h in active_hits
+        )
+        if not has_natural_protect_spikein:
+            for hit in sorted(active_hits, key=hit_sort_key):
+                if (
+                    _is_spikein_hit(hit)
+                    and hit.pident >= config.spikein_min_pident
+                    and hit.S_nr >= config.synthetic_top_band_frac * b_max_active
+                    and hit.qcov_nr >= 0.50
+                ):
+                    rep_tid = next((t for t in hit.parsed_taxids if t in SPIKEIN_TAXIDS), None)
+                    if rep_tid is None and hit.parsed_taxids:
+                        rep_tid, _ = resolve_taxid(hit.parsed_taxids[0], taxdump)
+                    rep_name = (
+                        name_of(rep_tid, taxdump) if rep_tid is not None else "PhiX174/ERCC spike-in"
+                    )
+                    return ("spikein", rep_tid, rep_name)
 
     if has_univec_hit:
         univec_vec_hit: MergedHit | None = None
@@ -577,8 +644,13 @@ def place_modality_hits(
     orf_lengths_aa: dict[str, int] | None = None,
 ) -> ModalityPlacement | None:
     """Score and place hits on the TaxID DAG using Track 3 math patches 1-3."""
+    blocked_tokens = (
+        normalize_blocked_accessions(blocked_accessions) if blocked_accessions else frozenset()
+    )
     valid_hits = [
-        h for h in hits if h.sseqid not in blocked_accessions and passes_quality_floor(h, config)
+        h
+        for h in hits
+        if not hit_matches_blocklist(h.sseqid, blocked_tokens) and passes_quality_floor(h, config)
     ]
     if not valid_hits:
         return None
@@ -1348,12 +1420,15 @@ __all__ = [
     "VECTOR_TITLE_RE",
     "MergedHit",
     "ModalityPlacement",
+    "accession_tokens",
     "check_pre_quarantine",
     "compute_hygiene_weight",
     "compute_length_scaled_delta_b",
+    "hit_matches_blocklist",
     "hit_sort_key",
     "infer_parent_contig",
     "merge_multi_hsp_hits",
+    "normalize_blocked_accessions",
     "parse_and_canonicalize_staxids",
     "passes_quality_floor",
     "place_modality_hits",

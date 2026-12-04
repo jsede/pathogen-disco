@@ -345,6 +345,23 @@ def _taxon_key(call: TaxonSummaryCall) -> tuple[str, int | str]:
     return ("unresolved", call.unresolved_taxid_key or call.scientific_name)
 
 
+def _resolve_sample_specimen_class(
+    sid: str,
+    call: TaxonSummaryCall,
+    ctx_by_sample: dict[str, SampleContext],
+    manifest_by_sid: dict[str, BatchManifestRow],
+) -> SpecimenClass:
+    ctx_s = ctx_by_sample.get(sid)
+    if ctx_s is not None and ctx_s.specimen_class != SpecimenClass.UNSPECIFIED:
+        return ctx_s.specimen_class
+    mrow_s = manifest_by_sid.get(sid)
+    if mrow_s is not None and mrow_s.specimen_class != SpecimenClass.UNSPECIFIED:
+        return mrow_s.specimen_class
+    if call.specimen_class != SpecimenClass.UNSPECIFIED:
+        return call.specimen_class
+    return SpecimenClass.UNSPECIFIED
+
+
 def run_batch_qc(
     batch_id: str,
     mode: RunMode,
@@ -476,11 +493,14 @@ def run_batch_qc(
 
     # 1. R_NTC Ratio Gate
     ntc_rpm_max: dict[tuple[str, int | str], float] = defaultdict(float)
+    ntc_asm_max: dict[tuple[str, int | str], int] = defaultdict(int)
     for ntc_sid in completed_ntcs:
         for call in calls_by_sample.get(ntc_sid, []):
             tkey = _taxon_key(call)
             if call.rpm_total_reads > ntc_rpm_max[tkey]:
                 ntc_rpm_max[tkey] = call.rpm_total_reads
+            if call.total_assembled_bp > ntc_asm_max[tkey]:
+                ntc_asm_max[tkey] = call.total_assembled_bp
 
     for sid in non_ntc_sids:
         for call in calls_by_sample[sid]:
@@ -504,15 +524,34 @@ def run_batch_qc(
                     _append_unique(call.warnings, "ntc_background_exceeded")
                     _append_unique(call.decision_trace, f"R_NTC_LIKELY_KITOME:{r_ntc:.3f}")
                 elif r_ntc < cfg.r_ntc_threshold:
-                    if call.quarantine_status == QuarantineStatus.CLEAN:
-                        call.quarantine_status = QuarantineStatus.POSSIBLE_KITOME
-                        if call.confidence_tier in {
-                            ConfidenceTier.HIGH_CONFIDENCE,
-                            ConfidenceTier.MODERATE_CONFIDENCE,
-                        }:
-                            call.confidence_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
-                    _append_unique(call.warnings, "ntc_background_possible_kitome")
-                    _append_unique(call.decision_trace, f"R_NTC_POSSIBLE_KITOME:{r_ntc:.3f}")
+                    ntc_asm = ntc_asm_max.get(tkey, 0)
+                    spec_class = _resolve_sample_specimen_class(
+                        sid, call, ctx_by_sample, manifest_by_sid
+                    )
+                    if (
+                        call.quarantine_status == QuarantineStatus.CLEAN
+                        and spec_class == SpecimenClass.NON_STERILE
+                        and call.total_assembled_bp >= cfg.ntc_asm_rescue_min_bp
+                        and call.n_contigs >= cfg.ntc_asm_rescue_min_contigs
+                        and call.total_reads_attributed >= cfg.ntc_asm_rescue_min_reads
+                        and call.total_assembled_bp
+                        >= cfg.ntc_asm_rescue_ratio * max(ntc_asm, cfg.ntc_asm_rescue_floor_bp)
+                    ):
+                        _append_unique(call.warnings, "ntc_trace_rescued_by_assembly")
+                        _append_unique(
+                            call.decision_trace,
+                            f"R_NTC_POSSIBLE_KITOME_RESCUED_BY_ASSEMBLY:{r_ntc:.3f}",
+                        )
+                    else:
+                        if call.quarantine_status == QuarantineStatus.CLEAN:
+                            call.quarantine_status = QuarantineStatus.POSSIBLE_KITOME
+                            if call.confidence_tier in {
+                                ConfidenceTier.HIGH_CONFIDENCE,
+                                ConfidenceTier.MODERATE_CONFIDENCE,
+                            }:
+                                call.confidence_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+                        _append_unique(call.warnings, "ntc_background_possible_kitome")
+                        _append_unique(call.decision_trace, f"R_NTC_POSSIBLE_KITOME:{r_ntc:.3f}")
             else:
                 if call.rpm_total_reads > 0.0:
                     ratio_no_ntc = call.rpm_total_reads / 1e-9
@@ -642,7 +681,19 @@ def run_batch_qc(
                 if ani_pct is None:
                     ani_pct = ani_lookup.get((None, donor_sid, victim_sid))
 
-                if b_raw <= theta_hop and ani_pct is not None and ani_pct >= cfg.hop_ani_min:
+                is_unassembled_victim = (
+                    vc.n_contigs == 0 or vc.assembly_status == "unassembled_read_rescue"
+                )
+                assembled_hop = (
+                    ani_pct is not None and ani_pct >= cfg.hop_ani_min and b_raw <= theta_hop
+                )
+                unassembled_shared_arm_hop = (
+                    ani_pct is None
+                    and shared_arm
+                    and is_unassembled_victim
+                    and b_raw <= cfg.hop_combinatorial_ceiling
+                )
+                if assembled_hop or unassembled_shared_arm_hop:
                     if vc.quarantine_status in {
                         QuarantineStatus.CLEAN,
                         QuarantineStatus.POSSIBLE_KITOME,
@@ -654,9 +705,12 @@ def run_batch_qc(
                     _append_unique(vc.warnings, "suspected_index_hopping_bleed")
                     if shared_arm:
                         _append_unique(vc.warnings, f"shared_index_arm_with_donor:{donor_sid}")
+                    if unassembled_shared_arm_hop:
+                        _append_unique(vc.warnings, "unassembled_shared_arm_hop")
+                    ani_str = f"{ani_pct:.2f}" if ani_pct is not None else "NA"
                     _append_unique(
                         vc.decision_trace,
-                        f"INDEX_HOP_BLEED:donor={donor_sid}:b_raw={b_raw:.6f}:ani={ani_pct:.2f}",
+                        f"INDEX_HOP_BLEED:donor={donor_sid}:b_raw={b_raw:.6f}:ani={ani_str}",
                     )
                     break
 

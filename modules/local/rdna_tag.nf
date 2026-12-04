@@ -30,7 +30,7 @@ process RDNA_TAG {
             KINGDOMS="\${KINGDOMS} mito"
         fi
         for kdom in \${KINGDOMS}; do
-            barrnap --kingdom "\${kdom}" --threads ${task.cpus} --outseq /dev/null "${contigs_fa}" > "barrnap.\${kdom}.gff" 2>/dev/null || true
+            barrnap --kingdom "\${kdom}" --reject 0.10 --threads ${task.cpus} --outseq /dev/null "${contigs_fa}" > "barrnap.\${kdom}.gff" 2>/dev/null || true
             if [ -s "barrnap.\${kdom}.gff" ]; then
                 gawk -F'\\t' -v kdom="\${kdom}" '!/^#/ && NF >= 9 { print \$0 "\\t" kdom }' "barrnap.\${kdom}.gff" >> barrnap.gff
             fi

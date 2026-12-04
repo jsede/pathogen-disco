@@ -976,50 +976,61 @@ def _read_outfmt6_strict(
 
 
 def read_blast_hits(path: Path) -> pl.DataFrame:
-    """Read and strictly validate 14-column BLASTn outfmt 6 hits."""
-    df = _read_outfmt6_strict(
-        path,
-        tool_label="BLASTn",
-        expected_cols=BLAST_OUTFMT6_COLS,
-        empty_schema=BLAST_SCHEMA,
-        numeric_types={
-            "qlen": pl.Int64(),
-            "pident": pl.Float64(),
-            "length": pl.Int64(),
-            "qstart": pl.Int64(),
-            "qend": pl.Int64(),
-            "sstart": pl.Int64(),
-            "send": pl.Int64(),
-            "evalue": pl.Float64(),
-            "bitscore": pl.Float64(),
-        },
-        required_numeric_cols=[
-            "qlen",
-            "pident",
-            "length",
-            "qstart",
-            "qend",
-            "sstart",
-            "send",
-            "evalue",
-            "bitscore",
-        ],
-        stitle_col_idx=3,
-        numeric_field_indices={
-            1: int,
-            4: float,
-            5: int,
-            6: int,
-            7: int,
-            8: int,
-            9: int,
-            10: float,
-            11: float,
-        },
-        tolerant_external=True,
-    )
+    """Read and strictly validate 14-column BLASTn outfmt 6 hits (TSV or Parquet)."""
+    numeric_types: dict[str, pl.DataType] = {
+        "qlen": pl.Int64(),
+        "pident": pl.Float64(),
+        "length": pl.Int64(),
+        "qstart": pl.Int64(),
+        "qend": pl.Int64(),
+        "sstart": pl.Int64(),
+        "send": pl.Int64(),
+        "evalue": pl.Float64(),
+        "bitscore": pl.Float64(),
+    }
+    required_numeric = [
+        "qlen",
+        "pident",
+        "length",
+        "qstart",
+        "qend",
+        "sstart",
+        "send",
+        "evalue",
+        "bitscore",
+    ]
+    if path.suffix.lower() == ".parquet":
+        df = _read_named_tsv_or_parquet(
+            path,
+            required_cols=BLAST_OUTFMT6_COLS,
+            empty_schema=BLAST_SCHEMA,
+            numeric_types={**numeric_types, "qcov": pl.Float64()},
+            required_numeric_cols=required_numeric,
+        )
+    else:
+        df = _read_outfmt6_strict(
+            path,
+            tool_label="BLASTn",
+            expected_cols=BLAST_OUTFMT6_COLS,
+            empty_schema=BLAST_SCHEMA,
+            numeric_types=numeric_types,
+            required_numeric_cols=required_numeric,
+            stitle_col_idx=3,
+            numeric_field_indices={
+                1: int,
+                4: float,
+                5: int,
+                6: int,
+                7: int,
+                8: int,
+                9: int,
+                10: float,
+                11: float,
+            },
+            tolerant_external=True,
+        )
     if df.height == 0:
-        return df
+        return _empty_df(BLAST_SCHEMA)
 
     _check_positive_coords(
         df,
@@ -1029,11 +1040,59 @@ def read_blast_hits(path: Path) -> pl.DataFrame:
         qend_col="qend",
     )
     _check_nonnegative_cols(df, path, cols=["pident", "evalue", "bitscore"])
-    return df.with_columns((pl.col("length") / pl.col("qlen")).clip(upper_bound=1.0).alias("qcov"))
+    if "qcov" not in df.columns:
+        df = df.with_columns((pl.col("length") / pl.col("qlen")).clip(upper_bound=1.0).alias("qcov"))
+    return df
 
 
 def read_diamond_hits(path: Path) -> pl.DataFrame:
-    """Read and strictly validate 13-column DIAMOND outfmt 6 hits, renaming qlen -> qlen_aa."""
+    """Read and strictly validate 13-column DIAMOND outfmt 6 hits (TSV or Parquet), using qlen_aa."""
+    if path.suffix.lower() == ".parquet":
+        df = _read_named_tsv_or_parquet(
+            path,
+            required_cols=[c if c != "qlen" else "qlen_aa" for c in DIAMOND_OUTFMT6_COLS],
+            empty_schema=DIAMOND_SCHEMA,
+            numeric_types={
+                "qlen_aa": pl.Int64(),
+                "pident": pl.Float64(),
+                "length": pl.Int64(),
+                "qstart": pl.Int64(),
+                "qend": pl.Int64(),
+                "sstart": pl.Int64(),
+                "send": pl.Int64(),
+                "evalue": pl.Float64(),
+                "bitscore": pl.Float64(),
+                "qcov": pl.Float64(),
+            },
+            required_numeric_cols=[
+                "qlen_aa",
+                "pident",
+                "length",
+                "qstart",
+                "qend",
+                "sstart",
+                "send",
+                "evalue",
+                "bitscore",
+            ],
+            column_aliases={"qlen": "qlen_aa"},
+        )
+        if df.height == 0:
+            return _empty_df(DIAMOND_SCHEMA)
+        _check_positive_coords(
+            df,
+            path,
+            positive_cols=["qlen_aa", "length", "sstart", "send"],
+            qstart_col="qstart",
+            qend_col="qend",
+        )
+        _check_nonnegative_cols(df, path, cols=["pident", "evalue", "bitscore"])
+        if "qcov" not in df.columns:
+            df = df.with_columns(
+                (pl.col("length") / pl.col("qlen_aa")).clip(upper_bound=1.0).alias("qcov")
+            )
+        return df
+
     df = _read_outfmt6_strict(
         path,
         tool_label="DIAMOND",
@@ -1092,32 +1151,43 @@ def read_diamond_hits(path: Path) -> pl.DataFrame:
 
 
 def read_cdd_hits(path: Path) -> pl.DataFrame:
-    """Read and strictly validate 8-column CDD rpsblast outfmt 6 hits."""
-    df = _read_outfmt6_strict(
-        path,
-        tool_label="CDD rpsblast",
-        expected_cols=CDD_OUTFMT6_COLS,
-        empty_schema=CDD_SCHEMA,
-        numeric_types={
-            "qstart": pl.Int64(),
-            "qend": pl.Int64(),
-            "evalue": pl.Float64(),
-            "bitscore": pl.Float64(),
-            "pident": pl.Float64(),
-        },
-        required_numeric_cols=["qstart", "qend", "evalue", "bitscore", "pident"],
-        stitle_col_idx=4,
-        numeric_field_indices={
-            1: int,
-            2: int,
-            5: float,
-            6: float,
-            7: float,
-        },
-        tolerant_external=True,
-    )
+    """Read and strictly validate 8-column CDD rpsblast outfmt 6 hits (TSV or Parquet)."""
+    numeric_types: dict[str, pl.DataType] = {
+        "qstart": pl.Int64(),
+        "qend": pl.Int64(),
+        "evalue": pl.Float64(),
+        "bitscore": pl.Float64(),
+        "pident": pl.Float64(),
+    }
+    required_numeric = ["qstart", "qend", "evalue", "bitscore", "pident"]
+    if path.suffix.lower() == ".parquet":
+        df = _read_named_tsv_or_parquet(
+            path,
+            required_cols=CDD_OUTFMT6_COLS,
+            empty_schema=CDD_SCHEMA,
+            numeric_types=numeric_types,
+            required_numeric_cols=required_numeric,
+        )
+    else:
+        df = _read_outfmt6_strict(
+            path,
+            tool_label="CDD rpsblast",
+            expected_cols=CDD_OUTFMT6_COLS,
+            empty_schema=CDD_SCHEMA,
+            numeric_types=numeric_types,
+            required_numeric_cols=required_numeric,
+            stitle_col_idx=4,
+            numeric_field_indices={
+                1: int,
+                2: int,
+                5: float,
+                6: float,
+                7: float,
+            },
+            tolerant_external=True,
+        )
     if df.height == 0:
-        return df
+        return _empty_df(CDD_SCHEMA)
 
     _check_positive_coords(df, path, qstart_col="qstart", qend_col="qend")
     _check_nonnegative_cols(df, path, cols=["evalue", "bitscore", "pident"])

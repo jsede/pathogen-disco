@@ -80,24 +80,49 @@ _SYNTHETIC_NAMES: frozenset[str] = frozenset(
     {"other sequences", "synthetic construct", "artificial sequences"}
 )
 
-# Curated high-consequence non-viral pathogens prioritized into Tier 1 alongside all viruses.
+# Curated high-consequence pathogens (aligned with db_manifest.yaml) prioritized into Tier 1 alongside viruses.
 _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
     {
+        # Viral Tier-1 watchlist families/genera/species
+        10242,  # Orthopoxvirus
+        11019,  # Alphavirus
+        11118,  # Coronaviridae
+        11158,  # Paramyxoviridae
+        11266,  # Filoviridae
+        11286,  # Lyssavirus
+        11308,  # Orthomyxoviridae
+        11584,  # Phlebovirus
+        11589,  # Uukuvirus
+        11617,  # Arenaviridae
+        178830,  # Bornaviridae
+        260964,  # Henipavirus
+        1335626,  # MERS-CoV
+        1980413,  # Hantaviridae
+        1980415,  # Nairoviridae
+        1980416,  # Peribunyaviridae
+        2733256,  # Bandavirus
+        3044782,  # Orthoflavivirus
+        3052223,  # Henipavirus hendraense
+        3052225,  # Henipavirus nipahense
+        3418604,  # Betacoronavirus pandemicum
+        # Bacterial, parasitic, and fungal Tier-1 pathogens
         173,  # Leptospira interrogans
         235,  # Brucella abortus
         236,  # Brucella ovis
         263,  # Francisella tularensis
-        446,  # Legionella pneumophila
         487,  # Neisseria meningitidis
         632,  # Yersinia pestis
         666,  # Vibrio cholerae
         777,  # Coxiella burnetii
         782,  # Rickettsia prowazekii
+        784,  # Orientia tsutsugamushi
         1392,  # Bacillus anthracis
+        1491,  # Clostridium botulinum
         1639,  # Listeria monocytogenes
-        1769,  # Mycobacterium leprae
         1773,  # Mycobacterium tuberculosis
         5207,  # Cryptococcus neoformans
+        5501,  # Coccidioides immitis
+        5658,  # Leishmania
         5661,  # Leishmania donovani
         5691,  # Trypanosoma brucei
         5693,  # Trypanosoma cruzi
@@ -117,6 +142,7 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         83554,  # Chlamydia psittaci
         120576,  # Brucella pinnipedialis
         120577,  # Brucella ceti
+        199306,  # Coccidioides posadasii
         498019,  # Candida auris
         1218315,  # Brucella inopinata
     }
@@ -257,6 +283,28 @@ def _load_taxid_file(raw_path: str) -> set[int]:
     return out
 
 
+def _is_viral_taxid(taxid: int, taxdump: _MiniTaxDump) -> bool:
+    ancs = taxdump.ancestors(taxid)
+    if not ancs:
+        ancs = (taxid,)
+    for anc in ancs:
+        anc_name = taxdump.names.get(anc, "").strip().lower()
+        if anc in _VIRAL_REALM_OR_ROOT_TAXIDS or anc_name in _VIRAL_REALM_NAMES:
+            return True
+    return False
+
+
+def _is_watchlist_candidate(
+    taxid: int,
+    taxdump: _MiniTaxDump,
+    watchlist: set[int],
+) -> bool:
+    ancs = taxdump.ancestors(taxid)
+    if not ancs:
+        ancs = (taxid,)
+    return any(anc in watchlist for anc in ancs)
+
+
 def _classify_tier(
     taxid: int,
     taxdump: _MiniTaxDump,
@@ -311,10 +359,10 @@ def _classify_tier(
 
 def _normalize_read_id(raw_id: str) -> str:
     tok = raw_id.strip()
-    if tok.startswith("@") or tok.startswith(">"):
+    if tok.startswith(("@", ">")):
         tok = tok[1:]
     tok = tok.split()[0] if tok else ""
-    if tok.endswith("/1") or tok.endswith("/2"):
+    if tok.endswith(("/1", "/2")):
         tok = tok[:-2]
     return tok
 
@@ -386,6 +434,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-read-pairs", type=int, default=3, help="Min pairs for Tier 2/3")
     parser.add_argument("--min-tier1-read-pairs", type=int, default=1, help="Min pairs for Tier 1")
     parser.add_argument("--tier1-cap", type=int, default=100, help="Per-taxon cap for Tier 1")
+    parser.add_argument(
+        "--min-tier1-floor",
+        type=int,
+        default=25,
+        help="Reserved read floor per watchlist Tier-1 taxon before water-filling remaining budget",
+    )
     parser.add_argument("--tier2-cap", type=int, default=50, help="Per-taxon cap for Tier 2")
     parser.add_argument("--tier3-cap", type=int, default=25, help="Per-taxon cap for Tier 3")
     parser.add_argument("--max-reads", type=int, default=5000, help="Global FASTA read cap")
@@ -642,21 +696,68 @@ def main(argv: list[str] | None = None) -> int:
 
     remaining_budget = max(0, args.max_reads)
     selected_by_taxon: dict[int, list[KeptRecord]] = defaultdict(list)
+    offsets: dict[int, int] = {tid: 0 for tid in candidates}
+    floor_cap = max(0, args.min_tier1_floor)
+
+    if floor_cap > 0 and remaining_budget > 0:
+        watchlist_tier1_taxa = sorted(
+            [
+                tid
+                for tid, (_, _, t) in candidates.items()
+                if t == 1
+                and per_taxon_sorted[tid]
+                and _is_watchlist_candidate(tid, taxdump, watchlist)
+            ],
+            key=lambda tid: (
+                1 if _is_viral_taxid(tid, taxdump) else 0,
+                -candidates[tid][1],
+                tid,
+            ),
+        )
+        if watchlist_tier1_taxa:
+            active_floor = list(watchlist_tier1_taxa)
+            while active_floor and remaining_budget > 0:
+                next_floor: list[int] = []
+                for tid in active_floor:
+                    if remaining_budget <= 0:
+                        break
+                    idx = offsets[tid]
+                    recs = per_taxon_sorted[tid]
+                    if idx < len(recs) and idx < floor_cap:
+                        selected_by_taxon[tid].append(recs[idx])
+                        offsets[tid] = idx + 1
+                        remaining_budget -= 1
+                        if idx + 1 < len(recs) and idx + 1 < floor_cap:
+                            next_floor.append(tid)
+                active_floor = next_floor
 
     for tier_num in (1, 2, 3):
         if remaining_budget <= 0:
             break
-        tier_taxa = sorted(
-            [
-                tid
-                for tid, (_, _, t) in candidates.items()
-                if t == tier_num and per_taxon_sorted[tid]
-            ],
-            key=lambda tid: (-candidates[tid][1], tid),
-        )
+        if tier_num == 1:
+            tier_taxa = sorted(
+                [
+                    tid
+                    for tid, (_, _, t) in candidates.items()
+                    if t == tier_num and offsets[tid] < len(per_taxon_sorted[tid])
+                ],
+                key=lambda tid: (
+                    1 if _is_viral_taxid(tid, taxdump) else 0,
+                    -candidates[tid][1],
+                    tid,
+                ),
+            )
+        else:
+            tier_taxa = sorted(
+                [
+                    tid
+                    for tid, (_, _, t) in candidates.items()
+                    if t == tier_num and offsets[tid] < len(per_taxon_sorted[tid])
+                ],
+                key=lambda tid: (-candidates[tid][1], tid),
+            )
         if not tier_taxa:
             continue
-        offsets = {tid: 0 for tid in tier_taxa}
         active = list(tier_taxa)
         while active and remaining_budget > 0:
             next_active: list[int] = []

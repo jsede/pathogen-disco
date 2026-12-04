@@ -161,17 +161,17 @@ def _contig_taxon_key_str(rec: ContigDecisionRecord) -> str:
 
 
 def _is_tier1_alert(call: TaxonSummaryCall) -> bool:
-    return (
-        call.quarantine_status == QuarantineStatus.CLEAN and call.call_tier == "TRACE_ALERT_REVIEW"
+    return call.quarantine_status == QuarantineStatus.CLEAN and (
+        call.is_tier1_alert or call.call_tier == "TRACE_ALERT_REVIEW"
     )
 
 
 def _is_unassembled_or_trace(call: TaxonSummaryCall) -> bool:
     return (
-        _is_tier1_alert(call)
-        or call.call_tier
+        call.call_tier
         in {"TRACE_ALERT_REVIEW", "PROBABLE_UNASSEMBLED", "LOW_CONFIDENCE_READ_CANDIDATE"}
-        or call.assembly_status in {"unassembled_read_rescue", "mixed"}
+        or call.assembly_status == "unassembled_read_rescue"
+        or (call.assembly_status == "mixed" and call.n_contigs == 0)
         or call.evidence_basis == EvidenceBasis.READ_ONLY_VERIFIED
     )
 
@@ -206,7 +206,7 @@ def _is_commensal_or_background(call: TaxonSummaryCall) -> bool:
 def _assign_sample_tab(call: TaxonSummaryCall) -> int:
     if call.kingdom_group == KingdomGroup.VIRUSES:
         return 0
-    if _is_tier1_alert(call):
+    if call.quarantine_status == QuarantineStatus.CLEAN and call.call_tier == "TRACE_ALERT_REVIEW":
         return 2
     if call.call_tier in {
         "HOST_BACKGROUND",
@@ -219,8 +219,6 @@ def _assign_sample_tab(call: TaxonSummaryCall) -> int:
     }:
         return 3
     if _is_unassembled_or_trace(call):
-        if call.assembly_status == "mixed" and _is_commensal_or_background(call):
-            return 3
         return 2
     if not _is_commensal_or_background(call):
         return 1
@@ -695,7 +693,7 @@ def render_sample_html(
         spotlight_parts.append(
             '<section class="alert-box">'
             "<h2>Tier-1 High-Consequence Alert Review</h2>"
-            "<p>Low-abundance verified read-only trace alerts requiring immediate clinical/biosecurity review.</p>"
+            "<p>Tier-1 watchlist detections and trace alerts requiring immediate clinical/biosecurity review.</p>"
             f'<div class="pd-hero-grid">{"".join(t1_cards)}</div>'
             "</section>"
         )
@@ -886,19 +884,36 @@ def render_sample_html(
     def _build_encoded_html(
         contigs_subset: Sequence[ContigDecisionRecord],
         *,
+        clean_subset: Sequence[TaxonSummaryCall] = clean_calls,
+        quar_subset: Sequence[TaxonSummaryCall] = quarantined_calls,
         non_priority_dom_cap: int | None = None,
+        strip_bg_call_details: bool = False,
     ) -> str:
         indexer = _AssetIndexer()
-        encoded_clean = [
-            _encode_call_record(
+        encoded_clean = []
+        for c in clean_subset:
+            rec_obj = _encode_call_record(
                 c, indexer, is_quarantined=False, sample_qc_flags=sample_qc_flag_set
             )
-            for c in clean_calls
-        ]
-        encoded_quar = [
-            _encode_call_record(c, indexer, is_quarantined=True, sample_qc_flags=sample_qc_flag_set)
-            for c in quarantined_calls
-        ]
+            if strip_bg_call_details and _is_commensal_or_background(c):
+                rec_obj.pop("rtit", None)
+                rec_obj.pop("doms", None)
+            encoded_clean.append(rec_obj)
+        encoded_quar = []
+        for c in quar_subset:
+            rec_obj = _encode_call_record(
+                c, indexer, is_quarantined=True, sample_qc_flags=sample_qc_flag_set
+            )
+            if strip_bg_call_details and c.quarantine_status not in {
+                QuarantineStatus.INDEX_HOP_SUSPECT,
+                QuarantineStatus.VECTOR_OR_SPIKEIN_ARTIFACT,
+                QuarantineStatus.CHIMERIC_SPLIT_QUARANTINE,
+                QuarantineStatus.EVE_ARTIFACT,
+                QuarantineStatus.HOST_EXON_BLEED,
+            }:
+                rec_obj.pop("rtit", None)
+                rec_obj.pop("doms", None)
+            encoded_quar.append(rec_obj)
 
         contigs_grouped: dict[str, list[dict[str, Any]]] = {}
         for rec in contigs_subset:
@@ -998,8 +1013,6 @@ def render_sample_html(
             item[0],
         ),
     )
-    if not non_priority_ranked:
-        return rendered
 
     def _subset_for_keep(k: int) -> list[ContigDecisionRecord]:
         keep = set(priority_indices)
@@ -1007,18 +1020,196 @@ def render_sample_html(
             keep.add(idx)
         return [rec for idx, rec in enumerate(featured_contigs) if idx in keep]
 
-    lo = 0
-    hi = len(non_priority_ranked)
-    best_html = _build_encoded_html(_subset_for_keep(0), non_priority_dom_cap=5)
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        cand_html = _build_encoded_html(_subset_for_keep(mid), non_priority_dom_cap=5)
-        if len(cand_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
-            best_html = cand_html
-            lo = mid + 1
+    base_html = _build_encoded_html(_subset_for_keep(0), non_priority_dom_cap=5)
+    if len(base_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+        if not non_priority_ranked:
+            return base_html
+        lo = 0
+        hi = len(non_priority_ranked)
+        best_html = base_html
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand_html = _build_encoded_html(_subset_for_keep(mid), non_priority_dom_cap=5)
+            if len(cand_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+                best_html = cand_html
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best_html
+
+    # Direct-call safety cap on priority contigs (>25 per (taxon, quarantine_status)) + M2 calls/qcalls budget
+    def _cap_priority_contigs(per_taxon_cap: int) -> list[ContigDecisionRecord]:
+        if per_taxon_cap <= 0:
+            return []
+        buckets: dict[tuple[str, bool], list[tuple[int, ContigDecisionRecord]]] = {}
+        for idx in sorted(priority_indices):
+            rec = featured_contigs[idx]
+            key = (_contig_taxon_key_str(rec), rec.quarantine_status != QuarantineStatus.CLEAN)
+            buckets.setdefault(key, []).append((idx, rec))
+        keep_p: set[int] = set()
+        for bucket in buckets.values():
+            bucket.sort(
+                key=lambda item: (-item[1].mapped_reads, -item[1].contig_len_bp, item[1].contig_id)
+            )
+            for idx, _ in bucket[:per_taxon_cap]:
+                keep_p.add(idx)
+        return [featured_contigs[idx] for idx in sorted(keep_p)]
+
+    capped_prio = _cap_priority_contigs(25)
+    if len(capped_prio) < len(priority_indices):
+        prio_only_html = _build_encoded_html(capped_prio, non_priority_dom_cap=5)
+        if len(prio_only_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+            if not non_priority_ranked:
+                return prio_only_html
+            prio_keep_ids = {id(rec) for rec in capped_prio}
+            lo = 0
+            hi = len(non_priority_ranked)
+            best_html = prio_only_html
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                keep_np = {idx for idx, _ in non_priority_ranked[:mid]}
+                cand_contigs = [
+                    rec
+                    for idx, rec in enumerate(featured_contigs)
+                    if (id(rec) in prio_keep_ids) or (idx in keep_np)
+                ]
+                cand_html = _build_encoded_html(cand_contigs, non_priority_dom_cap=5)
+                if len(cand_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+                    best_html = cand_html
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best_html
+
+    # Partition calls & qcalls: retain 100% of priority calls & INDEX_HOP_SUSPECT, compact background
+    prio_clean: list[TaxonSummaryCall] = []
+    bg_clean: list[TaxonSummaryCall] = []
+    for c in clean_calls:
+        if (
+            c.kingdom_group == KingdomGroup.VIRUSES
+            or _is_tier1_alert(c)
+            or c.is_tier1_alert
+            or c.is_curated_pathogen
+            or c.reported_as_pathogen
+            or not _is_commensal_or_background(c)
+        ):
+            prio_clean.append(c)
         else:
-            hi = mid - 1
-    return best_html
+            bg_clean.append(c)
+    bg_clean.sort(
+        key=lambda c: (
+            0 if c.n_contigs > 0 else 1,
+            0 if c.call_tier in {"DETECTED_ORGANISM", "COMMENSAL_BACKGROUND"} else 1,
+            -(float(c.rpm_total_reads) if math.isfinite(c.rpm_total_reads) else 0.0),
+            -int(c.total_reads_attributed),
+            -int(c.total_assembled_bp),
+            c.scientific_name.lower(),
+            _taxon_key_str(c),
+        )
+    )
+
+    _bg_quar_rank = {
+        QuarantineStatus.POSSIBLE_KITOME: 0,
+        QuarantineStatus.LIKELY_KITOME: 1,
+        QuarantineStatus.CLONAL_STACK_ARTIFACT: 2,
+        QuarantineStatus.DB_CONTAMINANT_OR_REPEAT: 3,
+    }
+    _prio_quar_statuses = {
+        QuarantineStatus.INDEX_HOP_SUSPECT,
+        QuarantineStatus.VECTOR_OR_SPIKEIN_ARTIFACT,
+        QuarantineStatus.CHIMERIC_SPLIT_QUARANTINE,
+        QuarantineStatus.EVE_ARTIFACT,
+        QuarantineStatus.HOST_EXON_BLEED,
+    }
+    prio_quar: list[TaxonSummaryCall] = []
+    bg_quar: list[TaxonSummaryCall] = []
+    for c in quarantined_calls:
+        if c.quarantine_status in _prio_quar_statuses or c.is_tier1_alert or c.is_curated_pathogen:
+            prio_quar.append(c)
+        else:
+            bg_quar.append(c)
+    bg_quar.sort(
+        key=lambda c: (
+            _bg_quar_rank.get(c.quarantine_status, 4),
+            0 if c.n_contigs > 0 else 1,
+            -(float(c.rpm_total_reads) if math.isfinite(c.rpm_total_reads) else 0.0),
+            -int(c.total_reads_attributed),
+            c.scientific_name.lower(),
+            _taxon_key_str(c),
+        )
+    )
+
+    def _call_contig_key(c: TaxonSummaryCall, is_quar: bool) -> tuple[str, bool]:
+        tstr = f"T:{c.taxid}" if c.taxid is not None else f"U:{c.scientific_name}"
+        return (tstr, is_quar)
+
+    def _render_with_budget(
+        prio_pool: Sequence[ContigDecisionRecord],
+        non_prio_pool: Sequence[ContigDecisionRecord],
+        k_bg: int,
+        *,
+        strip_bg: bool = False,
+    ) -> str:
+        max_bg_c = min(len(bg_clean), 300)
+        max_bg_q = min(len(bg_quar), 150)
+        n_c = min(max_bg_c, (k_bg * 3 + 2) // 5)
+        n_q = min(max_bg_q, k_bg - n_c)
+        if n_c + n_q < k_bg:
+            n_c = min(max_bg_c, k_bg - n_q)
+        kept_clean = [*prio_clean, *bg_clean[:n_c]]
+        kept_quar = [*prio_quar, *bg_quar[:n_q]]
+        kept_keys = {_call_contig_key(c, False) for c in kept_clean} | {
+            _call_contig_key(c, True) for c in kept_quar
+        }
+        kept_ids = {id(rec) for rec in prio_pool} | {id(rec) for rec in non_prio_pool}
+        contigs_sub = [
+            rec
+            for rec in featured_contigs
+            if id(rec) in kept_ids
+            and (_contig_taxon_key_str(rec), rec.quarantine_status != QuarantineStatus.CLEAN)
+            in kept_keys
+        ]
+        return _build_encoded_html(
+            contigs_sub,
+            clean_subset=kept_clean,
+            quar_subset=kept_quar,
+            non_priority_dom_cap=5,
+            strip_bg_call_details=strip_bg,
+        )
+
+    max_k_bg = min(len(bg_clean), 300) + min(len(bg_quar), 150)
+    non_prio_cap_pool = [rec for _, rec in non_priority_ranked[:150]]
+    for np_pool in (non_prio_cap_pool, []):
+        zero_html = _render_with_budget(capped_prio, np_pool, 0)
+        if len(zero_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+            lo = 0
+            hi = max_k_bg
+            best_html = zero_html
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand_html = _render_with_budget(capped_prio, np_pool, mid)
+                if len(cand_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+                    best_html = cand_html
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best_html
+
+    for p_cap in (10, 5, 2, 1, 0):
+        for strip_bg in (False, True):
+            cand_html = _render_with_budget(
+                _cap_priority_contigs(p_cap), [], 0, strip_bg=strip_bg
+            )
+            if len(cand_html.encode("utf-8")) < _SAMPLE_HTML_MAX_BYTES:
+                return cand_html
+
+    return _build_encoded_html(
+        [],
+        clean_subset=prio_clean,
+        quar_subset=prio_quar,
+        non_priority_dom_cap=0,
+        strip_bg_call_details=True,
+    )
 
 
 def render_cohort_html(
@@ -1090,11 +1281,12 @@ def render_cohort_html(
     ribo_fails = sum(1 for s in sample_records if s.get("ribo_s") == "FAIL")
     total_quar = sum(int(s.get("n_quar") or 0) for s in sample_records)
 
-    kitome_count = sum(
-        int(v) for k, v in q_counts.items() if "KITOME" in str(k) or "CLONAL" in str(k)
-    )
+    kitome_count = sum(int(v) for k, v in q_counts.items() if "KITOME" in str(k))
+    clonal_count = sum(int(v) for k, v in q_counts.items() if "CLONAL" in str(k))
     hop_count = sum(int(v) for k, v in q_counts.items() if "INDEX_HOP" in str(k))
-    other_q_count = max(0, sum(int(v) for v in q_counts.values()) - kitome_count - hop_count)
+    other_q_count = max(
+        0, sum(int(v) for v in q_counts.values()) - kitome_count - clonal_count - hop_count
+    )
 
     payload = {
         "v": "2.0",
@@ -1183,7 +1375,7 @@ def render_cohort_html(
     <div class="pd-kpi">
       <div class="pd-kpi-title">6. Quarantined Calls</div>
       <div class="pd-kpi-val">{_esc(total_quar)}</div>
-      <div class="pd-kpi-sub">Kitome: {_esc(kitome_count)} | Hop: {_esc(hop_count)} | Other: {_esc(other_q_count)}</div>
+      <div class="pd-kpi-sub">Kitome: {_esc(kitome_count)} | Clonal: {_esc(clonal_count)} | Hop: {_esc(hop_count)} | Other: {_esc(other_q_count)}</div>
     </div>
   </section>
 

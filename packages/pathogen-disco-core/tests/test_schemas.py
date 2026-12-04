@@ -1106,3 +1106,77 @@ def test_m1a_univec_line1_embedded_tab_repair_and_invalid_rejection(tmp_path: Pa
     )
     with pytest.raises(SchemaValidationError, match=r"Numeric coercion failure.*pident"):
         read_univec_hits(uv12_bad_num)
+
+
+def test_r4_parquet_evidence_readers_roundtrip(tmp_path: Path) -> None:
+    """BLASTn, DIAMOND, and CDD readers natively ingest Parquet files from results/evidence."""
+    import polars as pl
+
+    blast_pq = tmp_path / "blastn.parquet"
+    pl.DataFrame(
+        {
+            "qseqid": ["c1"],
+            "qlen": [1000],
+            "sseqid": ["NC_1"],
+            "stitle": ["Influenza C virus"],
+            "pident": [99.0],
+            "length": [800],
+            "qstart": [1],
+            "qend": [800],
+            "sstart": [10],
+            "send": [809],
+            "evalue": [0.0],
+            "bitscore": [1400.0],
+            "staxids": ["2955935"],
+            "sskingdoms": ["Viruses"],
+        }
+    ).write_parquet(blast_pq)
+    bdf = read_blast_hits(blast_pq)
+    assert bdf.height == 1
+    assert bdf["qcov"][0] == pytest.approx(0.8)
+
+    dmnd_pq = tmp_path / "diamond.parquet"
+    pl.DataFrame(
+        {
+            "qseqid": ["c1_1"],
+            "qlen_aa": [300],
+            "sseqid": ["YP_1"],
+            "stitle": ["HEF protein"],
+            "pident": [95.0],
+            "length": [270],
+            "qstart": [1],
+            "qend": [270],
+            "sstart": [1],
+            "send": [270],
+            "evalue": [1e-100],
+            "bitscore": [500.0],
+            "staxids": [None],
+            "qcov": [0.9],
+        },
+        schema_overrides={"staxids": pl.Utf8},
+    ).write_parquet(dmnd_pq)
+    ddf = read_diamond_hits(dmnd_pq)
+    assert ddf.height == 1
+    assert ddf["qlen_aa"][0] == 300
+    assert ddf["qcov"][0] == pytest.approx(0.9)
+
+    cdd_pq = tmp_path / "cdd.parquet"
+    pl.DataFrame(
+        {
+            "qseqid": ["c1_1"],
+            "qstart": [10],
+            "qend": [200],
+            "sseqid": ["gnl|CDD|12345"],
+            "stitle": ["pfam00001"],
+            "evalue": [1e-20],
+            "bitscore": [110.0],
+            "pident": [45.0],
+        }
+    ).write_parquet(cdd_pq)
+    cdf = read_cdd_hits(cdd_pq)
+    assert cdf.height == 1
+    assert cdf["sseqid"][0] == "gnl|CDD|12345"
+
+    empty_blast_pq = tmp_path / "empty_blast.parquet"
+    pl.DataFrame(schema=bdf.schema).write_parquet(empty_blast_pq)
+    assert read_blast_hits(empty_blast_pq).height == 0

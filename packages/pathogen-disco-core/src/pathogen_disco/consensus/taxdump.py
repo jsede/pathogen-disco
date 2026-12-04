@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import logging
+import re
 import sys
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -75,6 +76,166 @@ _EUK_PARASITE_CLADE_NAMES: frozenset[str] = frozenset(
 )
 
 _SYNTHETIC_ROOT_TAXIDS: frozenset[int] = frozenset({28384, 32630, 81077})
+
+# Curated human-infecting eukaryotic parasite genera/species used ONLY in --mode clinical
+# (never alters classify_kingdom_group or --mode wildlife discovery).
+CLINICAL_HUMAN_PARASITE_TAXIDS: frozenset[int] = frozenset(
+    {
+        # Apicomplexa
+        5820,  # Plasmodium
+        5810,  # Toxoplasma
+        5811,  # Toxoplasma gondii
+        5806,  # Cryptosporidium
+        5864,  # Babesia
+        5884,  # Cyclospora
+        5815,  # Cystoisospora
+        5889,  # Sarcocystis
+        # Kinetoplastea / Metamonada / Blastocystis
+        5658,  # Leishmania
+        5691,  # Trypanosoma brucei
+        5693,  # Trypanosoma cruzi
+        5740,  # Giardia
+        5721,  # Trichomonas
+        61795,  # Pentatrichomonas hominis
+        67031,  # Dientamoeba fragilis
+        10910,  # Blastocystis
+        12968,  # Blastocystis hominis
+        # Amoebae (strictly species 5763 Naegleria fowleri, NOT genus 5761)
+        5758,  # Entamoeba
+        5759,  # Entamoeba histolytica
+        5763,  # Naegleria fowleri
+        5754,  # Acanthamoeba
+        66527,  # Balamuthia mandrillaris
+        689763,  # Sappinia pedata
+        # Microsporidia
+        6035,  # Encephalitozoon
+        6032,  # Enterocytozoon
+        6040,  # Vittaforma
+        103448,  # Trachipleistophora
+        59008,  # Anncaliia
+        # Platyhelminthes (excludes Trichobilharzia 100600/100601)
+        6181,  # Schistosoma
+        79923,  # Clonorchis
+        6197,  # Opisthorchis
+        6191,  # Fasciola
+        34505,  # Paragonimus
+        6202,  # Taenia
+        6209,  # Echinococcus
+        85432,  # Hymenolepis
+        6214,  # Diphyllobothrium
+        2058756,  # Dibothriocephalus
+        6217,  # Spirometra
+        # Nematoda
+        6247,  # Strongyloides
+        6251,  # Ascaris
+        51021,  # Ancylostoma
+        51030,  # Necator
+        6278,  # Brugia
+        6292,  # Wuchereria
+        7209,  # Loa
+        6281,  # Onchocerca
+        6283,  # Enterobius
+        36086,  # Trichuris
+        6333,  # Trichinella
+        6264,  # Toxocara
+        6268,  # Anisakis
+        6296,  # Angiostrongylus
+        6322,  # Gnathostoma
+        6272,  # Dracunculus
+    }
+)
+
+CLINICAL_CURATED_VIRAL_TAXIDS: frozenset[int] = frozenset(
+    {
+        11244,  # Pneumoviridae
+        1868215,  # Orthopneumovirus
+        3049954,  # Orthopneumovirus hominis (RSV)
+        11250,  # Human orthopneumovirus (legacy)
+        162387,  # Metapneumovirus
+        3049952,  # Metapneumovirus hominis (HMPV)
+        162145,  # Human metapneumovirus (legacy)
+        10292,  # Orthoherpesviridae
+        10358,  # Cytomegalovirus
+        3050295,  # Cytomegalovirus humanbeta5 (HCMV)
+        10359,  # Human betaherpesvirus 5
+        3050292,  # Simplexvirus humanalpha1
+        10298,  # HSV-1
+        10310,  # HSV-2
+        10335,  # VZV
+        10376,  # EBV
+        32603,  # HHV-6A
+        32604,  # HHV-6B
+        3050298,  # HHV-7
+        37296,  # HHV-8 / KSHV
+        1891765,  # WUPyV
+        1891762,  # KIPyV
+        10632,  # JCPyV
+        10629,  # BKPyV
+        10509,  # Mastadenovirus
+        1979160,  # Respirovirus
+        2560065,  # Orthorubulavirus
+        11229,  # Morbillivirus
+        12059,  # Enterovirus
+        1803956,  # Parechovirus
+        12092,  # Hepatovirus
+        142786,  # Norovirus
+        10912,  # Rotavirus
+        39733,  # Astroviridae
+        1511884,  # Bocaparvovirus
+        329641,  # Primate bocaparvovirus
+        40120,  # Erythroparvovirus
+        10798,  # Parvovirus B19
+        11646,  # Lentivirus
+        11676,  # HIV-1
+        10405,  # Orthohepadnavirus
+        10407,  # HBV
+        11102,  # Hepacivirus
+        11103,  # HCV
+        12096,  # Paslahepevirus
+        11118,  # Coronaviridae
+        11308,  # Orthomyxoviridae
+        11158,  # Paramyxoviridae
+    }
+)
+
+CLINICAL_BACTERIOPHAGE_CLADE_TAXIDS: frozenset[int] = frozenset(
+    {
+        2731619,  # Caudoviricetes
+        2732419,  # Tubulavirales
+        10860,  # Inoviridae
+        2732418,  # Petitvirales
+        10841,  # Microviridae
+        2732406,  # Levivirales
+        2732544,  # Mindivirales
+        10877,  # Cystoviridae
+        10656,  # Tectiviridae
+        10659,  # Corticoviridae
+        10474,  # Corticoviridae (legacy)
+        10472,  # Plasmaviridae
+        12333,  # unclassified bacterial viruses
+        10847,  # Escherichia virus phiX174
+        2844188,  # Escherichia virus phiX174 (ICTV)
+    }
+)
+
+CLINICAL_BACTERIOPHAGE_CLADE_NAMES: frozenset[str] = frozenset(
+    {
+        "caudoviricetes",
+        "tubulavirales",
+        "inoviridae",
+        "petitvirales",
+        "microviridae",
+        "levivirales",
+        "mindivirales",
+        "cystoviridae",
+        "tectiviridae",
+        "corticoviridae",
+        "plasmaviridae",
+        "unclassified bacterial viruses",
+    }
+)
+
+CLINICAL_BACTERIOPHAGE_TITLE_RE = re.compile(r"\b(?:bacterio)?phages?\b", re.IGNORECASE)
 
 _RANK_NORMALIZATION_MAP: dict[str, str] = {
     "superkingdom": "domain",
@@ -843,12 +1004,60 @@ def match_taxid_against_watchlist(
     return None
 
 
+def is_clinical_human_parasite(taxid: int | None, index: TaxDumpIndex) -> bool:
+    """Return True if taxid (resolved) belongs to the curated clinical human-parasite allowlist."""
+    if taxid is None or taxid <= 0:
+        return False
+    res_tid, _ = resolve_taxid(taxid, index)
+    if res_tid is None:
+        return False
+    return any(anc in CLINICAL_HUMAN_PARASITE_TAXIDS for anc in ancestor_path(res_tid, index))
+
+
+def is_clinical_curated_virus(taxid: int | None, index: TaxDumpIndex) -> bool:
+    """Return True if taxid (resolved) belongs to the curated clinical human-virus panel."""
+    if taxid is None or taxid <= 0:
+        return False
+    res_tid, _ = resolve_taxid(taxid, index)
+    if res_tid is None:
+        return False
+    return any(anc in CLINICAL_CURATED_VIRAL_TAXIDS for anc in ancestor_path(res_tid, index))
+
+
+def is_clinical_bacteriophage(
+    taxid: int | None,
+    index: TaxDumpIndex,
+    *,
+    name_or_title: str | None = None,
+) -> bool:
+    """Return True if taxid or name/title indicates a bacteriophage lineage."""
+    if taxid is not None and taxid > 0:
+        res_tid, _ = resolve_taxid(taxid, index)
+        if res_tid is not None:
+            for anc in ancestor_path(res_tid, index):
+                if anc in CLINICAL_BACTERIOPHAGE_CLADE_TAXIDS:
+                    return True
+                if name_of(anc, index).strip().lower() in CLINICAL_BACTERIOPHAGE_CLADE_NAMES:
+                    return True
+            if CLINICAL_BACTERIOPHAGE_TITLE_RE.search(name_of(res_tid, index)):
+                return True
+    return bool(name_or_title and CLINICAL_BACTERIOPHAGE_TITLE_RE.search(name_or_title))
+
+
 __all__ = [
+    "CLINICAL_BACTERIOPHAGE_CLADE_NAMES",
+    "CLINICAL_BACTERIOPHAGE_CLADE_TAXIDS",
+    "CLINICAL_BACTERIOPHAGE_TITLE_RE",
+    "CLINICAL_CURATED_VIRAL_TAXIDS",
+    "CLINICAL_HUMAN_PARASITE_TAXIDS",
     "TaxDumpIndex",
     "ancestor_path",
     "canonical_species_taxid",
     "classify_kingdom_group",
     "compile_watchlist_taxids",
+    "is_clinical_bacteriophage",
+    "is_clinical_curated_virus",
+    "is_clinical_human_parasite",
     "is_descendant_or_equal",
     "lineage_has_name_or_taxid",
     "load_taxdump",

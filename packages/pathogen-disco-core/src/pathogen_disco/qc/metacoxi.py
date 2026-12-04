@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,51 @@ VERTEBRATE_CLASSES: frozenset[str] = frozenset(
 NON_VERTEBRATE_CHORDATE_CLASSES: frozenset[str] = frozenset(
     {"ascidiacea", "thaliacea", "appendicularia", "leptocardii"}
 )
+
+_BUILTIN_CONTAMINATED_COI_ACCESSIONS: frozenset[str] = frozenset(
+    {
+        "MH776981",
+        "MH776982",
+        "MH776983",
+        "MH776984",
+        "MH776985",
+        "MH776986",
+        "MH776987",
+        "MH776988",
+        "JQ350477",
+        "KM578799",
+        "KM578800",
+        "KM578802",
+        "KM578803",
+        "MH894360",
+        "EF576928",
+        "KR102520",
+        "HNDSA001-19.COI-5P",
+        "HNDS001-18.COI-5P",
+    }
+)
+
+_ACC_VERSION_RE = re.compile(r"\.\d+$")
+
+
+def _normalize_coi_accession(acc: str) -> str:
+    return _ACC_VERSION_RE.sub("", acc.strip().upper())
+
+
+def _load_coi_blocklist(coi_blocklist_path: Path | None) -> frozenset[str]:
+    blocked = set(_BUILTIN_CONTAMINATED_COI_ACCESSIONS)
+    if coi_blocklist_path is not None and coi_blocklist_path.is_file():
+        for raw_line in coi_blocklist_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            token = line.split("\t")[0].split()[0]
+            if token.lower() in {"accession", "acc", "id"}:
+                continue
+            norm = _normalize_coi_accession(token)
+            if norm:
+                blocked.add(norm)
+    return frozenset(blocked)
 
 
 @dataclass
@@ -428,6 +474,9 @@ def profile_metacoxi(
     taxdump_dir: Path | None = None,
     coi_taxid_slice: Path | None = None,
     config: RunConfig | None = None,
+    is_negative_control: bool = False,
+    is_positive_control: bool = False,
+    coi_blocklist_path: Path | None = None,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Profile MetaCOXI alignment coverage against named-header taxonomy metadata (M2)."""
     cfg = config or RunConfig(mode=mode)
@@ -494,12 +543,24 @@ def profile_metacoxi(
             f"{neg_cov_cols} of {metacoxi_pileup}"
         )
 
-    filtered = cov_df.with_columns(
-        (pl.col("Plus_reads") + pl.col("Minus_reads")).alias("total_reads")
-    ).filter(
-        (pl.col("total_reads") >= cfg.metacoxi_min_reads)
-        & (pl.col("Covered_percent") >= cfg.metacoxi_min_cov_pct)
-        & (pl.col("Covered_bases") >= cfg.metacoxi_min_cov_bases)
+    blocked_accessions = _load_coi_blocklist(coi_blocklist_path)
+    filtered = (
+        cov_df.with_columns(
+            (pl.col("Plus_reads") + pl.col("Minus_reads")).alias("total_reads"),
+            pl.col("ID")
+            .cast(pl.Utf8)
+            .str.strip_chars()
+            .str.to_uppercase()
+            .str.replace(r"\.\d+$", "")
+            .alias("_norm_id"),
+        )
+        .filter(
+            ~pl.col("_norm_id").is_in(list(blocked_accessions))
+            & (pl.col("total_reads") > 0)
+            & (pl.col("Covered_percent") >= cfg.metacoxi_min_cov_pct)
+            & (pl.col("Covered_bases") >= cfg.metacoxi_min_cov_bases)
+        )
+        .drop("_norm_id")
     )
 
     if filtered.height == 0:
@@ -569,8 +630,6 @@ def profile_metacoxi(
             continue
 
         resolved_tid, res_status = tax_index.resolve_taxid(raw_tid)
-        if res_status == "deleted":
-            qc_flags.append("COI_DELETED_TAXID")
 
         raw_species = _clean_optional_text(row.get("Species"))
         fallback_rank_name = ""
@@ -581,12 +640,10 @@ def profile_metacoxi(
                     fallback_rank_name = cand_name
                     break
 
-        if res_status == "merged" and resolved_tid is not None:
+        if resolved_tid is not None:
             canonical_species = tax_index.names.get(resolved_tid, "").strip()
             species_name = canonical_species or raw_species or fallback_rank_name or acc
         else:
-            if not raw_species and resolved_tid is not None:
-                raw_species = tax_index.names.get(resolved_tid, "").strip()
             species_name = raw_species or fallback_rank_name or acc
 
         phylum = _clean_optional_text(row.get("Phylum"))
@@ -657,6 +714,7 @@ def profile_metacoxi(
                 "is_declared_host": is_decl,
                 "is_parasite_or_vector": is_para,
                 "_is_vertebrate": is_vert,
+                "_has_deleted_taxid": res_status == "deleted",
             }
         else:
             agg = grouped[key]
@@ -670,6 +728,7 @@ def profile_metacoxi(
             agg["is_declared_host"] = agg["is_declared_host"] or is_decl
             agg["is_parasite_or_vector"] = agg["is_parasite_or_vector"] or is_para
             agg["_is_vertebrate"] = agg["_is_vertebrate"] or is_vert
+            agg["_has_deleted_taxid"] = agg["_has_deleted_taxid"] or (res_status == "deleted")
 
     if (
         null_species_taxid_rows > 0
@@ -691,7 +750,9 @@ def profile_metacoxi(
             unmatched_accessions,
         )
 
-    records = list(grouped.values())
+    records = [r for r in grouped.values() if int(r["total_reads"]) >= cfg.metacoxi_min_reads]
+    if any(r.get("_has_deleted_taxid") for r in records):
+        qc_flags.append("COI_DELETED_TAXID")
     if not records:
         return empty_df, {**empty_meta, "qc_flags": _dedup_flags(qc_flags)}
     total_all_reads = sum(int(r["total_reads"]) for r in records)
@@ -726,7 +787,12 @@ def profile_metacoxi(
     vert_rows = [r for r in records if r["_is_vertebrate"]]
     vert_total = sum(int(r["total_reads"]) for r in vert_rows)
     host_coi_concordant: bool | None
-    if vert_total == 0 or (resolved_declared_taxid is None and norm_declared_name is None):
+    if (
+        is_negative_control
+        or is_positive_control
+        or vert_total == 0
+        or (resolved_declared_taxid is None and norm_declared_name is None)
+    ):
         host_coi_concordant = None
     else:
         declared_vert_reads = sum(int(r["total_reads"]) for r in vert_rows if r["is_declared_host"])
@@ -745,7 +811,9 @@ def profile_metacoxi(
             else:
                 host_coi_concordant = True
         else:
-            if not top_vert["is_declared_host"] and top_vert_frac >= cfg.single_coi_swap_min:
+            if declared_vert_reads == 0 or (
+                not top_vert["is_declared_host"] and top_vert_frac >= cfg.single_coi_swap_min
+            ):
                 host_coi_concordant = False
                 qc_flags.append("HOST_COI_MISMATCH")
             else:

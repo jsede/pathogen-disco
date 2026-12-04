@@ -96,6 +96,14 @@ def preflight_cmd(
         str | None,
         typer.Option("--host", help="Declared host key in manifest.hosts."),
     ] = None,
+    specimen_class: Annotated[
+        SpecimenClass | None,
+        typer.Option(
+            "--specimen-class",
+            "--specimen_class",
+            help="Specimen sterility class (sterile | non_sterile | unspecified).",
+        ),
+    ] = None,
     db_override: Annotated[
         Path | None,
         typer.Option(
@@ -169,6 +177,7 @@ def preflight_cmd(
             mode=mode,
             input_type=input_type,
             host=host,
+            specimen_class=specimen_class,
             db_override_path=db_override,
             site_root=site_root,
             check_gadi=check_gadi,
@@ -271,6 +280,24 @@ def qc_host_cmd(
         Path | None,
         typer.Option("--out-sex-tsv", help="Output path for sex_check.tsv."),
     ] = None,
+    is_negative_control: Annotated[
+        bool,
+        typer.Option(
+            "--is-negative-control/--no-is-negative-control",
+            help="Mark sample as negative control (skip host COI mismatch alerts).",
+        ),
+    ] = False,
+    is_positive_control: Annotated[
+        bool,
+        typer.Option(
+            "--is-positive-control/--no-is-positive-control",
+            help="Mark sample as positive control (skip host COI mismatch alerts).",
+        ),
+    ] = False,
+    coi_blocklist: Annotated[
+        Path | None,
+        typer.Option("--coi-blocklist", help="Optional contaminated COI accession blocklist TSV."),
+    ] = None,
 ) -> None:
     """Run MetaCOXI host profiling, XY/ZW sex-check, and RiboDepletionQC."""
     with _cli_error_boundary():
@@ -303,6 +330,9 @@ def qc_host_cmd(
             out_qc_json=out_qc_json,
             out_metacoxi_tsv=out_metacoxi_tsv,
             out_sex_tsv=out_sex_tsv,
+            is_negative_control=is_negative_control,
+            is_positive_control=is_positive_control,
+            coi_blocklist=coi_blocklist,
         )
 
 

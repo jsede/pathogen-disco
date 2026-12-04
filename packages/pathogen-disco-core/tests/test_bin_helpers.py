@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -12,7 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from pathogen_disco.schemas import read_abundance, read_diamond_hits, read_per_base_coverage
+from pathogen_disco.qc.sex_check import evaluate_sex_check
+from pathogen_disco.schemas import (
+    METACOXI_COVERAGE_COLS,
+    InputType,
+    read_abundance,
+    read_diamond_hits,
+    read_metacoxi_coverage,
+    read_per_base_coverage,
+)
+from pathogen_disco.schemas.manifest import HostSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BIN_DIR = REPO_ROOT / "bin"
@@ -449,3 +460,562 @@ def test_extract_low_coding_fna_nt_orfs_plain_and_gz(tmp_path: Path) -> None:
     )
     assert bad_proc.returncode != 0
     assert "--out-orfs-nt requires --fna" in bad_proc.stderr
+
+
+def _write_exec(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def test_verify_unassembled_species_unique_top_band_and_tier1_gate(tmp_path: Path) -> None:
+    """verify_unassembled.py passes -max_target_seqs 25, rejects cellular congener ties, preserves conspecific strains, enforces >=3/0.50/3 Tier-1 gate, and narrows Phenuiviridae."""
+    from tests.e2e.conftest import write_taxdump
+
+    from pathogen_disco.schemas import read_unassembled_evidence
+
+    verify_script = BIN_DIR / "verify_unassembled.py"
+    td = write_taxdump(
+        tmp_path / "td",
+        nodes=[
+            (1, 1, "no rank"),
+            (10239, 1, "acellular root"),
+            (2559587, 10239, "realm"),
+            (1980418, 2559587, "family"),  # Phenuiviridae
+            (11584, 1980418, "genus"),  # Phlebovirus
+            (11585, 11584, "species"),  # RVFV
+            (2733257, 1980418, "genus"),  # Coguvirus
+            (2034157, 2733257, "species"),  # Watermelon crinkle leaf-associated virus 2
+            (2731341, 10239, "realm"),
+            (10292, 2731341, "family"),
+            (10358, 10292, "genus"),
+            (3050295, 10358, "species"),  # HCMV
+            (10359, 3050295, "strain"),  # HHV-5 strain
+            (131567, 1, "cellular root"),
+            (2, 131567, "domain"),
+            (543, 2, "family"),
+            (632, 543, "species"),  # Yersinia pestis
+            (1345708, 543, "species"),  # Yersinia kristensenii
+            (615, 543, "species"),  # Serratia marcescens
+            (487, 2, "species"),  # Neisseria meningitidis
+            (1639, 2, "species"),  # Listeria monocytogenes
+            (169963, 1639, "strain"),
+            (393133, 1639, "strain"),
+            (1642, 2, "species"),  # Listeria innocua
+        ],
+        names=[
+            (1, "root", "scientific name"),
+            (10239, "Viruses", "scientific name"),
+            (2559587, "Riboviria", "scientific name"),
+            (1980418, "Phenuiviridae", "scientific name"),
+            (11584, "Phlebovirus", "scientific name"),
+            (11585, "Rift Valley fever phlebovirus", "scientific name"),
+            (2733257, "Coguvirus", "scientific name"),
+            (2034157, "Watermelon crinkle leaf-associated virus 2", "scientific name"),
+            (2731341, "Duplodnaviria", "scientific name"),
+            (10292, "Orthoherpesviridae", "scientific name"),
+            (10358, "Cytomegalovirus", "scientific name"),
+            (3050295, "Cytomegalovirus humanbeta5", "scientific name"),
+            (10359, "Human betaherpesvirus 5", "scientific name"),
+            (131567, "cellular organisms", "scientific name"),
+            (2, "Bacteria", "scientific name"),
+            (543, "Enterobacteriaceae", "scientific name"),
+            (632, "Yersinia pestis", "scientific name"),
+            (1345708, "Yersinia kristensenii", "scientific name"),
+            (615, "Serratia marcescens", "scientific name"),
+            (487, "Neisseria meningitidis", "scientific name"),
+            (1639, "Listeria monocytogenes", "scientific name"),
+            (169963, "Listeria monocytogenes EGD-e", "scientific name"),
+            (393133, "Listeria monocytogenes FSL R2-561", "scientific name"),
+            (1642, "Listeria innocua", "scientific name"),
+        ],
+    )
+
+    nt_dir = tmp_path / "nt"
+    nt_dir.mkdir()
+    (nt_dir / "core_nt.nal").write_text("TITLE core_nt\n", encoding="utf-8")
+
+    cand_tsv = tmp_path / "cand.tsv"
+    cand_tsv.write_text(
+        "\n".join(
+            [
+                "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\treads_sampled_for_verify\tmean_k2_conf\tpriority_tier\tis_tier1_candidate",
+                "632\tYersinia pestis\t10\t200\t5\t10.0\t5\t0.9\t1\ttrue",
+                "1639\tListeria monocytogenes\t10\t200\t4\t10.0\t4\t0.9\t1\ttrue",
+                "487\tNeisseria meningitidis\t2\t40\t2\t2.0\t2\t0.9\t1\ttrue",
+                "3050295\tCytomegalovirus humanbeta5\t10\t200\t4\t10.0\t4\t0.9\t1\tfalse",
+                "2034157\tWatermelon crinkle leaf-associated virus 2\t5\t100\t4\t5.0\t4\t0.9\t1\tfalse",
+                "11585\tRift Valley fever phlebovirus\t5\t100\t4\t5.0\t4\t0.9\t1\ttrue",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    fa_lines: list[str] = []
+    for i in range(5):
+        fa_lines.extend([f">yp_{i}|k2_taxid=632|k2_conf=0.90", "ACGT" * 20])
+    for i in range(4):
+        fa_lines.extend([f">lm_{i}|k2_taxid=1639|k2_conf=0.90", "TGCA" * 20])
+    for i in range(2):
+        fa_lines.extend([f">nm_{i}|k2_taxid=487|k2_conf=0.90", "AACC" * 20])
+    for i in range(4):
+        fa_lines.extend([f">hcmv_{i}|k2_taxid=3050295|k2_conf=0.90", "GGTT" * 20])
+    for i in range(4):
+        fa_lines.extend([f">cogu_{i}|k2_taxid=2034157|k2_conf=0.90", "CCGG" * 20])
+    for i in range(4):
+        fa_lines.extend([f">rvf_{i}|k2_taxid=11585|k2_conf=0.90", "ATCG" * 20])
+    cand_fa = tmp_path / "cand.fa"
+    cand_fa.write_text("\n".join(fa_lines) + "\n", encoding="utf-8")
+
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    blast_args_log = tmp_path / "blast_args.txt"
+    _write_exec(
+        mock_bin / "blastn",
+        f"""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+Path({str(blast_args_log)!r}).write_text(" ".join(args), encoding="utf-8")
+for i in range(5):
+    qid = f"yp_{{i}}|k2_taxid=632|k2_conf=0.90"
+    if i < 3:
+        print(f"{{qid}}\\t632\\t99.0\\t1e-30\\t140.0")
+        print(f"{{qid}}\\t615\\t98.5\\t1e-29\\t139.0")
+    else:
+        print(f"{{qid}}\\t632;1345708\\t99.0\\t1e-30\\t140.0")
+for i in range(4):
+    qid = f"lm_{{i}}|k2_taxid=1639|k2_conf=0.90"
+    print(f"{{qid}}\\t169963\\t100.0\\t1e-30\\t140.0")
+    print(f"{{qid}}\\t393133\\t100.0\\t1e-30\\t140.0")
+    print(f"{{qid}}\\t1642\\t92.0\\t1e-20\\t120.0")
+for i in range(2):
+    qid = f"nm_{{i}}|k2_taxid=487|k2_conf=0.90"
+    print(f"{{qid}}\\t487\\t100.0\\t1e-30\\t140.0")
+for i in range(4):
+    qid = f"hcmv_{{i}}|k2_taxid=3050295|k2_conf=0.90"
+    print(f"{{qid}}\\t10359\\t100.0\\t1e-30\\t140.0")
+for i in range(4):
+    qid = f"cogu_{{i}}|k2_taxid=2034157|k2_conf=0.90"
+    print(f"{{qid}}\\t2034157\\t100.0\\t1e-30\\t140.0")
+for i in range(4):
+    qid = f"rvf_{{i}}|k2_taxid=11585|k2_conf=0.90"
+    print(f"{{qid}}\\t11585\\t100.0\\t1e-30\\t140.0")
+""",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+    out_tsv = tmp_path / "ev.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(verify_script),
+            "--sample-id",
+            "S_R4",
+            "--candidates-tsv",
+            str(cand_tsv),
+            "--candidates-fa",
+            str(cand_fa),
+            "--taxdump-dir",
+            str(td),
+            "--nt-prefix",
+            str(nt_dir / "core_nt"),
+            "--out",
+            str(out_tsv),
+        ],
+        env=env,
+        check=True,
+    )
+
+    logged_args = blast_args_log.read_text(encoding="utf-8")
+    assert "-max_target_seqs 25" in logged_args
+
+    df = read_unassembled_evidence(out_tsv)
+    by_tid = {int(r["taxid"]): r for r in df.iter_rows(named=True)}
+
+    # Y. pestis congener/multi-taxid ties rejected
+    assert by_tid[632]["reads_aligned"] == 5
+    assert by_tid[632]["reads_taxon_confirmed"] == 0
+    assert by_tid[632]["verified_by_alignment"] is False
+    assert by_tid[632]["is_tier1_alert"] is False
+
+    # L. monocytogenes conspecific strain ties preserved + Tier-1 confirmed
+    assert by_tid[1639]["reads_taxon_confirmed"] == 4
+    assert by_tid[1639]["verified_fraction"] == pytest.approx(1.0)
+    assert by_tid[1639]["is_tier1_alert"] is True
+
+    # 2-read / 2-bin N. meningitidis verified_by_alignment=True, but is_tier1_alert=False
+    assert by_tid[487]["verified_by_alignment"] is True
+    assert by_tid[487]["reads_taxon_confirmed"] == 2
+    assert by_tid[487]["is_tier1_alert"] is False
+
+    # HCMV confirmed, non-Tier-1
+    assert by_tid[3050295]["verified_by_alignment"] is True
+    assert by_tid[3050295]["reads_taxon_confirmed"] == 4
+    assert by_tid[3050295]["is_tier1_alert"] is False
+
+    # Phenuiviridae narrowed: Coguvirus is NOT Tier-1, Phlebovirus IS Tier-1
+    assert by_tid[2034157]["verified_by_alignment"] is True
+    assert by_tid[2034157]["is_tier1_alert"] is False
+    assert by_tid[11585]["verified_by_alignment"] is True
+    assert by_tid[11585]["is_tier1_alert"] is True
+
+
+def test_select_unasm_verify_reads_nonviral_tier1_floor(tmp_path: Path) -> None:
+    """select_unasm_verify_reads.py enforces --min-tier1-floor for non-viral watchlist taxa before viral flood."""
+    from tests.e2e.conftest import write_taxdump
+
+    select_script = BIN_DIR / "select_unasm_verify_reads.py"
+
+    nodes = [
+        (1, 1, "no rank"),
+        (10239, 1, "acellular root"),
+        (131567, 1, "cellular root"),
+        (2, 131567, "domain"),
+        (4751, 131567, "kingdom"),
+        (199306, 4751, "species"),  # Coccidioides posadasii
+        (1491, 2, "species"),  # Clostridium botulinum
+    ]
+    names = [
+        (1, "root", "scientific name"),
+        (10239, "Viruses", "scientific name"),
+        (131567, "cellular organisms", "scientific name"),
+        (2, "Bacteria", "scientific name"),
+        (4751, "Fungi", "scientific name"),
+        (199306, "Coccidioides posadasii", "scientific name"),
+        (1491, "Clostridium botulinum", "scientific name"),
+    ]
+    phage_tids = list(range(900001, 900061))
+    for ptid in phage_tids:
+        nodes.append((ptid, 10239, "species"))
+        names.append((ptid, f"Phage_{ptid}", "scientific name"))
+    td = write_taxdump(tmp_path / "td", nodes=nodes, names=names)
+
+    bases = ["A", "C", "G", "T"]
+    r1_lines: list[str] = []
+    k2_out_lines: list[str] = []
+    k2_rep_lines: list[str] = [
+        "10.0\t40\t40\tS\t199306\t  Coccidioides posadasii",
+        "5.0\t15\t15\tS\t1491\t  Clostridium botulinum",
+    ]
+
+    def _seq_for(idx: int) -> str:
+        # deterministic unique 80bp sequence per index via LCG
+        out = []
+        state = (idx + 1) * 2654435761 + 0x9E3779B9
+        for _ in range(80):
+            state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+            out.append(bases[(state >> 16) & 3])
+        return "".join(out)
+
+    read_idx = 0
+    for i in range(40):
+        rid = f"coc_{i}"
+        seq = _seq_for(read_idx)
+        read_idx += 1
+        r1_lines.append(f"@{rid}\n{seq}\n+\n{'I' * 80}")
+        k2_out_lines.append(f"C\t{rid}\t199306\t80\t199306:20")
+    for i in range(15):
+        rid = f"cbot_{i}"
+        seq = _seq_for(read_idx)
+        read_idx += 1
+        r1_lines.append(f"@{rid}\n{seq}\n+\n{'I' * 80}")
+        k2_out_lines.append(f"C\t{rid}\t1491\t80\t1491:20")
+    for ptid in phage_tids:
+        k2_rep_lines.append(f"1.0\t10\t10\tS\t{ptid}\t  Phage_{ptid}")
+        for i in range(10):
+            rid = f"ph_{ptid}_{i}"
+            seq = _seq_for(read_idx)
+            read_idx += 1
+            r1_lines.append(f"@{rid}\n{seq}\n+\n{'I' * 80}")
+            k2_out_lines.append(f"C\t{rid}\t{ptid}\t80\t{ptid}:20")
+
+    r1_fq = tmp_path / "r1.fastq"
+    r1_fq.write_text("\n".join(r1_lines) + "\n", encoding="utf-8")
+    k2_out = tmp_path / "k2_out.tsv"
+    k2_out.write_text("\n".join(k2_out_lines) + "\n", encoding="utf-8")
+    k2_rep = tmp_path / "k2_rep.tsv"
+    k2_rep.write_text("\n".join(k2_rep_lines) + "\n", encoding="utf-8")
+
+    out_tsv = tmp_path / "cand.tsv"
+    out_fa = tmp_path / "cand.fa"
+    subprocess.run(
+        [
+            sys.executable,
+            str(select_script),
+            "--k2-out",
+            str(k2_out),
+            "--k2-report",
+            str(k2_rep),
+            "--r1",
+            str(r1_fq),
+            "--taxdump-dir",
+            str(td),
+            "--max-reads",
+            "100",
+            "--min-tier1-floor",
+            "25",
+            "--out-tsv",
+            str(out_tsv),
+            "--out-fa",
+            str(out_fa),
+        ],
+        check=True,
+    )
+
+    lines = out_tsv.read_text(encoding="utf-8").splitlines()
+    hdr = lines[0].split("\t")
+    rows = {
+        int(row["taxid"]): row
+        for row in (dict(zip(hdr, ln.split("\t"), strict=True)) for ln in lines[1:])
+    }
+    assert int(rows[199306]["reads_sampled_for_verify"]) >= 25
+    assert int(rows[1491]["reads_sampled_for_verify"]) == 15
+
+
+def test_filter_host_bam_streaming_pileup_parity(tmp_path: Path) -> None:
+    """P2 #15: filter_host_bam.py --out-pileup emits all @SQ contigs, merged Covered_bases, and <1e-4 X/A & Y/A parity."""
+    samtools = shutil.which("samtools")
+    assert samtools is not None, "samtools is required for test_filter_host_bam_streaming_pileup_parity"
+    script = BIN_DIR / "filter_host_bam.py"
+
+    # Synthetic SAM with @SQ headers (including zero-read autosome NC_060926.1)
+    # 1. NC_060925.1 (autosome, LN=10000):
+    #    - r_auto_1 (+): pos 101, 100M, 50A+50C, NM:i:0 -> [100, 200) (100 aligned bp, 50 GC)
+    #    - r_auto_2 (-): pos 151, 50M2I30M10D20M, 102G, NM:i:2 -> [150,200), [200,230), D@230..240, [240,260)
+    #      merged Covered_bases = |[100,230)| + |[240,260)| = 130 + 20 = 150 (NOT 200 sum, NOT 160 with D!)
+    #      Plus_reads=1, Minus_reads=1, Avg_fold=200/10000=0.02, Covered_percent=1.5, Read_GC=152/202
+    #    - rejected: unmapped (flag=4), high NM (NM:i:20 -> 0.20 > 0.08), low aligned frac (38M112S -> 0.253 < 0.70)
+    # 2. NC_060926.1 (autosome, LN=10000): 0 reads (must still be emitted for sex_check autosomal_len_bp!)
+    # 3. NC_060947.1 (chrX, LN=10000): 2 reads (+ and -), 100M each -> Plus=1, Minus=1, Covered_bases=200
+    # 4. NC_060948.1 (chrY, LN=10000): 1 read (+), 100M -> Plus=1, Minus=0, Covered_bases=100
+    # 5. NC_012920.1 (mito, LN=1000): 1 read (+), 80=20X -> Plus=1, Minus=0, Covered_bases=100
+    sam_lines = [
+        "@HD\tVN:1.6\tSO:unsorted",
+        "@SQ\tSN:NC_060925.1\tLN:10000",
+        "@SQ\tSN:NC_060926.1\tLN:10000",
+        "@SQ\tSN:NC_060947.1\tLN:10000",
+        "@SQ\tSN:NC_060948.1\tLN:10000",
+        "@SQ\tSN:NC_012920.1\tLN:1000",
+        f"r_auto_1\t0\tNC_060925.1\t101\t60\t100M\t*\t0\t0\t{'A' * 50}{'C' * 50}\t{'I' * 100}\tNM:i:0",
+        f"r_auto_2\t16\tNC_060925.1\t151\t60\t50M2I30M10D20M\t*\t0\t0\t{'G' * 102}\t{'I' * 102}\tNM:i:2",
+        f"r_rej_unmapped\t4\t*\t0\t0\t*\t*\t0\t0\t{'A' * 100}\t{'I' * 100}",
+        f"r_rej_nm\t0\tNC_060925.1\t501\t60\t100M\t*\t0\t0\t{'A' * 100}\t{'I' * 100}\tNM:i:20",
+        f"r_rej_short\t0\tNC_060925.1\t601\t60\t38M112S\t*\t0\t0\t{'A' * 150}\t{'I' * 150}\tNM:i:0",
+        f"r_chrx_1\t0\tNC_060947.1\t1\t60\t100M\t*\t0\t0\t{'A' * 100}\t{'I' * 100}\tNM:i:0",
+        f"r_chrx_2\t16\tNC_060947.1\t501\t60\t100M\t*\t0\t0\t{'T' * 100}\t{'I' * 100}\tNM:i:0",
+        f"r_chry_1\t0\tNC_060948.1\t1\t60\t100M\t*\t0\t0\t{'C' * 100}\t{'I' * 100}\tNM:i:0",
+        f"r_mito_1\t0\tNC_012920.1\t1\t60\t80=20X\t*\t0\t0\t{'C' * 100}\t{'I' * 100}\tNM:i:2",
+    ]
+    sam_path = tmp_path / "host_collated.sam"
+    sam_path.write_text("\n".join(sam_lines) + "\n", encoding="utf-8")
+    in_bam = tmp_path / "host_collated.bam"
+    subprocess.run([samtools, "view", "-bS", "-o", str(in_bam), str(sam_path)], check=True)
+
+    # Run 1: with --out-host-bam AND --out-pileup
+    host_bam = tmp_path / "out_host.bam"
+    nonhost_bam_1 = tmp_path / "out_nonhost_1.bam"
+    pileup_1 = tmp_path / "out_1.pileup.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--in-bam",
+            str(in_bam),
+            "--mode",
+            "dna",
+            "--out-host-bam",
+            str(host_bam),
+            "--out-nonhost-bam",
+            str(nonhost_bam_1),
+            "--out-pileup",
+            str(pileup_1),
+            "--threads",
+            "1",
+        ],
+        check=True,
+    )
+
+    # Run 2: WITHOUT --out-host-bam (streaming pileup only)
+    nonhost_bam_2 = tmp_path / "out_nonhost_2.bam"
+    pileup_2 = tmp_path / "out_2.pileup.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--in-bam",
+            str(in_bam),
+            "--mode",
+            "dna",
+            "--out-nonhost-bam",
+            str(nonhost_bam_2),
+            "--out-pileup",
+            str(pileup_2),
+            "--threads",
+            "1",
+        ],
+        check=True,
+    )
+
+    assert pileup_1.read_text(encoding="utf-8") == pileup_2.read_text(encoding="utf-8")
+    raw_lines = pileup_2.read_text(encoding="utf-8").splitlines()
+    assert raw_lines[0].split("\t") == METACOXI_COVERAGE_COLS
+
+    df = read_metacoxi_coverage(pileup_2)
+    assert df["ID"].to_list() == [
+        "NC_060925.1",
+        "NC_060926.1",
+        "NC_060947.1",
+        "NC_060948.1",
+        "NC_012920.1",
+    ]
+    by_id = {row["ID"]: row for row in df.to_dicts()}
+
+    auto1 = by_id["NC_060925.1"]
+    assert auto1["Length"] == 10000
+    assert auto1["Plus_reads"] == 1
+    assert auto1["Minus_reads"] == 1
+    assert auto1["Covered_bases"] == 150
+    assert auto1["Avg_fold"] == pytest.approx(0.02, abs=1e-4)
+    assert auto1["Covered_percent"] == pytest.approx(1.5, abs=1e-4)
+    assert auto1["Read_GC"] == pytest.approx(152 / 202, abs=1e-4)
+
+    auto2 = by_id["NC_060926.1"]
+    assert auto2["Length"] == 10000
+    assert auto2["Plus_reads"] == 0
+    assert auto2["Minus_reads"] == 0
+    assert auto2["Covered_bases"] == 0
+    assert auto2["Avg_fold"] == pytest.approx(0.0)
+    assert auto2["Covered_percent"] == pytest.approx(0.0)
+
+    # Confirm BAM routing: 6 host reads in out_host.bam, 3 rejected reads in out_nonhost_2.bam
+    host_qnames = subprocess.run(
+        [samtools, "view", str(host_bam)], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    nonhost_qnames = subprocess.run(
+        [samtools, "view", str(nonhost_bam_2)], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert len(host_qnames) == 6
+    assert {ln.split("\t")[0] for ln in nonhost_qnames} == {"r_rej_unmapped", "r_rej_nm", "r_rej_short"}
+
+    # Parity check against analytical pileup.sh reference TSV via evaluate_sex_check
+    ref_pileup = tmp_path / "ref_pileup_sh.tsv"
+    with ref_pileup.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        w.writerow(METACOXI_COVERAGE_COLS)
+        w.writerow(["NC_060925.1", 0.02, 10000, 0.0, 1.5, 150, 1, 1, 152 / 202, 0, 0.0])
+        w.writerow(["NC_060926.1", 0.0, 10000, 0.0, 0.0, 0, 0, 0, 0.0, 0, 0.0])
+        w.writerow(["NC_060947.1", 0.02, 10000, 0.0, 2.0, 200, 1, 1, 0.0, 0, 0.0])
+        w.writerow(["NC_060948.1", 0.01, 10000, 0.0, 1.0, 100, 1, 0, 1.0, 0, 0.0])
+        w.writerow(["NC_012920.1", 0.1, 1000, 0.0, 10.0, 100, 1, 0, 1.0, 0, 0.0])
+
+    host_spec = HostSpec(
+        host_taxid=9606,
+        assembly="T2T-CHM13v2.0",
+        accession="GCF_009914755.1",
+        fcs_screened=True,
+        hostile_masked_bowtie2_prefix="/db/Homo_sapiens",
+        expected_host_class="Mammalia",
+        sex_system="XY",
+        chrX="NC_060947.1",
+        chrY="NC_060948.1",
+        mito="NC_012920.1",
+        chrX_nonpar_len_bp=10000,
+        chrY_nonpar_len_bp=10000,
+        autosomal_length_bp=None,
+        sex_check_supported=True,
+    )
+    from pathogen_disco.schemas.config import RunConfig
+
+    sex_cfg = RunConfig(input_type=InputType.DNA, sex_min_autosomal_reads=1, sex_min_xy_reads=1)
+    stream_df, _ = evaluate_sex_check("S_STREAM", InputType.DNA, host_spec, pileup_2, config=sex_cfg)
+    ref_df, _ = evaluate_sex_check("S_REF", InputType.DNA, host_spec, ref_pileup, config=sex_cfg)
+
+    assert stream_df["autosomal_reads"].item() == 2
+    assert stream_df["autosomal_depth"].item() == pytest.approx(ref_df["autosomal_depth"].item(), abs=1e-6)
+    assert abs(stream_df["x_autosome_ratio"].item() - ref_df["x_autosome_ratio"].item()) < 1e-4
+    assert abs(stream_df["y_autosome_ratio"].item() - ref_df["y_autosome_ratio"].item()) < 1e-4
+
+    # Empty-alignment BAM: header-only @SQ contigs still emitted with 0 counts
+    empty_sam = tmp_path / "empty.sam"
+    empty_sam.write_text(
+        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:NC_060925.1\tLN:5000\n@SQ\tSN:NC_060947.1\tLN:2000\n",
+        encoding="utf-8",
+    )
+    empty_bam = tmp_path / "empty.bam"
+    subprocess.run([samtools, "view", "-bS", "-o", str(empty_bam), str(empty_sam)], check=True)
+    empty_pileup = tmp_path / "empty.pileup.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--in-bam",
+            str(empty_bam),
+            "--mode",
+            "dna",
+            "--out-nonhost-bam",
+            str(tmp_path / "empty_nonhost.bam"),
+            "--out-pileup",
+            str(empty_pileup),
+        ],
+        check=True,
+    )
+    empty_df = read_metacoxi_coverage(empty_pileup)
+    assert empty_df["ID"].to_list() == ["NC_060925.1", "NC_060947.1"]
+    assert empty_df["Covered_bases"].to_list() == [0, 0]
+    assert empty_df["Plus_reads"].to_list() == [0, 0]
+
+    # --mode rna spliced N case: 30M500N30M (60/100=0.60 -> accepted in rna, rejected in dna; N excluded from Covered_bases)
+    rna_sam = tmp_path / "rna.sam"
+    rna_sam.write_text(
+        "@HD\tVN:1.6\tSO:unsorted\n"
+        "@SQ\tSN:NC_060925.1\tLN:5000\n"
+        f"r_spliced\t0\tNC_060925.1\t101\t60\t30M500N30M40S\t*\t0\t0\t{'A' * 100}\t{'I' * 100}\tNM:i:0\n",
+        encoding="utf-8",
+    )
+    rna_bam = tmp_path / "rna.bam"
+    subprocess.run([samtools, "view", "-bS", "-o", str(rna_bam), str(rna_sam)], check=True)
+
+    rna_pileup = tmp_path / "rna.pileup.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--in-bam",
+            str(rna_bam),
+            "--mode",
+            "rna",
+            "--out-nonhost-bam",
+            str(tmp_path / "rna_nonhost.bam"),
+            "--out-pileup",
+            str(rna_pileup),
+        ],
+        check=True,
+    )
+    rna_df = read_metacoxi_coverage(rna_pileup)
+    assert rna_df["Plus_reads"].to_list() == [1]
+    assert rna_df["Covered_bases"].to_list() == [60]
+
+    dna_spliced_pileup = tmp_path / "dna_spliced.pileup.tsv"
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--in-bam",
+            str(rna_bam),
+            "--mode",
+            "dna",
+            "--out-nonhost-bam",
+            str(tmp_path / "dna_spliced_nonhost.bam"),
+            "--out-pileup",
+            str(dna_spliced_pileup),
+        ],
+        check=True,
+    )
+    dna_spliced_df = read_metacoxi_coverage(dna_spliced_pileup)
+    assert dna_spliced_df["Plus_reads"].to_list() == [0]
+    assert dna_spliced_df["Covered_bases"].to_list() == [0]
+
+

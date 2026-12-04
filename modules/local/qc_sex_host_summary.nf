@@ -53,6 +53,8 @@ process QC_SEX_AND_HOST_SUMMARY {
     def metacoxi_meta = manifest_map?.databases?.metacoxi?.taxonomy_tsv ?: ''
     def rrna_flag = (meta.input_type == 'rna' && rrna_stats_files) ? "--rrna-stats '${rrna_stats_files}'" : ""
     def sex_flag = (meta.declared_sex && meta.declared_sex != 'Unknown') ? "--declared-sex '${meta.declared_sex}'" : ""
+    def ntc_flag = meta.is_negative_control ? "--is-negative-control" : ""
+    def pos_ctrl_flag = meta.is_positive_control ? "--is-positive-control" : ""
     """
     set -euo pipefail
     if ! command -v pathogen-disco >/dev/null 2>&1; then
@@ -171,6 +173,8 @@ Path("${meta.id}.sample_context.json").write_text(json.dumps(ctx, indent=2) + "\
         ${rrna_flag} \\
         \${TAXDUMP_ARG[@]+"\${TAXDUMP_ARG[@]}"} \\
         ${sex_flag} \\
+        ${ntc_flag} \\
+        ${pos_ctrl_flag} \\
         --phix-removed "\${PHIX_VAL}" \\
         --ercc-removed "\${ERCC_VAL}" \\
         --human-handler-reads-rpm "\${RPM_VAL}" \\
@@ -189,6 +193,8 @@ Path("${meta.id}.sample_context.json").write_text(json.dumps(ctx, indent=2) + "\
     def metacoxi_meta = manifest_map?.databases?.metacoxi?.taxonomy_tsv ?: ''
     def rrna_flag = (meta.input_type == 'rna' && rrna_stats_files) ? "--rrna-stats '${rrna_stats_files}'" : ""
     def sex_flag = (meta.declared_sex && meta.declared_sex != 'Unknown') ? "--declared-sex '${meta.declared_sex}'" : ""
+    def ntc_flag = meta.is_negative_control ? "--is-negative-control" : ""
+    def pos_ctrl_flag = meta.is_positive_control ? "--is-positive-control" : ""
     """
     set -euo pipefail
     if ! command -v pathogen-disco >/dev/null 2>&1; then
@@ -307,6 +313,8 @@ Path("${meta.id}.sample_context.json").write_text(json.dumps(ctx, indent=2) + "\
         ${rrna_flag} \\
         \${TAXDUMP_ARG[@]+"\${TAXDUMP_ARG[@]}"} \\
         ${sex_flag} \\
+        ${ntc_flag} \\
+        ${pos_ctrl_flag} \\
         --phix-removed "\${PHIX_VAL}" \\
         --ercc-removed "\${ERCC_VAL}" \\
         --human-handler-reads-rpm "\${RPM_VAL}" \\

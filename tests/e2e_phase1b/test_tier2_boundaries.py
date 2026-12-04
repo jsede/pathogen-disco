@@ -183,7 +183,7 @@ def test_t2_fa1_05_wildlife_mode_skips_hprc_depletion_tasks(tmp_path: Path) -> N
 
 
 def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
-    """T2-FA2-01: Gadi queue routing routes <=250.GB to normalbw and >250.GB to hugemem."""
+    """T2-FA2-01: Gadi routes <=250.GB to normalbw, OOM >250.GB to hugemem, non-OOM 255 keeps normalbw, and RRNA_DEPLETE_RIBODETECTOR routes to normalsr."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     params = cfg.get("params", {})
     thresh_gb = parse_nf_memory_gb(params.get("gadi_highmem_thresh"))
@@ -191,6 +191,7 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
         f"Expected gadi_highmem_thresh == 250.GB, got {params.get('gadi_highmem_thresh')!r}"
     )
     assert params.get("gadi_queue_standard") == "normalbw"
+    assert params.get("gadi_queue_rrna") == "normalsr"
 
     process_cfg = cfg.get("process", {})
     diamond_mem_raw = (process_cfg.get("withLabel:process_diamond_chunk") or {}).get("memory")
@@ -198,15 +199,29 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
     assert diamond_mem is not None and abs(diamond_mem - 128.0) < 1e-3 and diamond_mem <= 250.0, (
         f"Expected process_diamond_chunk attempt-1 memory == 128.GB (<= 250.GB), got {diamond_mem} from {diamond_mem_raw!r}"
     )
-    diamond_retry_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=2)
-    assert diamond_retry_mem is not None and diamond_retry_mem > 250.0, (
-        f"Expected process_diamond_chunk retry scaling to cross 250.GB, got {diamond_retry_mem}"
+    diamond_oom_mem = evaluate_nf_memory_gb(
+        diamond_mem_raw, params=params, attempt=2, exit_status=137, prev_mem_gb=128.0
+    )
+    assert diamond_oom_mem is not None and diamond_oom_mem > 250.0, (
+        f"Expected process_diamond_chunk OOM (137) retry scaling to cross 250.GB, got {diamond_oom_mem}"
+    )
+    diamond_255_mem = evaluate_nf_memory_gb(
+        diamond_mem_raw, params=params, attempt=2, exit_status=255, prev_mem_gb=128.0
+    )
+    assert diamond_255_mem is not None and abs(diamond_255_mem - 128.0) < 1e-3 and diamond_255_mem <= 250.0, (
+        f"Expected process_diamond_chunk exit 255 retry to stay at 128.GB (normalbw), got {diamond_255_mem}"
     )
 
     queue_expr = str(process_cfg.get("queue") or "")
     assert "gadi_highmem_thresh" in queue_expr or "250" in queue_expr
     assert "gadi_queue_highmem" in queue_expr or "hugemem" in queue_expr
     assert "gadi_queue_standard" in queue_expr or "normalbw" in queue_expr
+
+    rrna_cfg = process_cfg.get("withName:RRNA_DEPLETE_RIBODETECTOR") or {}
+    rrna_queue_expr = str(rrna_cfg.get("queue") or "")
+    assert "gadi_queue_rrna" in rrna_queue_expr or "normalsr" in rrna_queue_expr, (
+        f"Expected RRNA_DEPLETE_RIBODETECTOR queue to use params.gadi_queue_rrna, got {rrna_queue_expr!r}"
+    )
 
 
 def test_t2_fa2_02_gadi_stage_core_nt_to_jobfs_toggle(tmp_path: Path) -> None:
@@ -305,22 +320,107 @@ def test_t2_fa2_02_gadi_stage_core_nt_to_jobfs_toggle(tmp_path: Path) -> None:
 
 
 def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path) -> None:
-    """T2-FA2-03: Gadi errorStrategy retries transient PBS/OOM exit codes with bounded maxRetries."""
+    """T2-FA2-03: Gadi errorStrategy retries transient PBS/OOM/Singularity exit codes (maxRetries=3) with OOM-only RAM/time scaling."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     proc = cfg.get("process", {})
     max_retries = proc.get("maxRetries")
-    assert isinstance(max_retries, int) and 1 <= max_retries <= 3, (
-        f"Expected bounded maxRetries in [1, 3], got {max_retries!r}"
-    )
+    assert max_retries == 3, f"Expected maxRetries == 3, got {max_retries!r}"
 
     err_strategy = str(proc.get("errorStrategy") or "")
     assert "retry" in err_strategy and "finish" in err_strategy, (
         f"Expected retry/finish errorStrategy in resolved Gadi config, got {err_strategy!r}"
     )
-    for code in ("137", "140", "143", "265", "271"):
+    for code in ("125", "137", "140", "143", "255", "265", "271"):
         assert re.search(rf"\b{code}\b", err_strategy), (
             f"Resolved Gadi errorStrategy missing transient exit code {code}: {err_strategy!r}"
         )
+
+    # Live Nextflow runtime retry probe:
+    # - 255 retries without scaling memory/time
+    # - 137 scales memory/time
+    # - 137 -> 255 retains scaled memory/time across non-OOM 255
+    rt_dir = tmp_path / "retry_probe"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    probe_nf = rt_dir / "probe_retry.nf"
+    probe_nf.write_text(
+        (
+            "nextflow.enable.dsl = 2\n"
+            "process P_RETRY_255 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R255:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 255; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_137 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R137:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 137; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_137_255 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"RMIX:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 137; fi\n"
+            "    if [ ${task.attempt} -eq 2 ]; then exit 255; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "workflow {\n"
+            "    P_RETRY_255()\n"
+            "    P_RETRY_137()\n"
+            "    P_RETRY_137_255()\n"
+            "}\n"
+        ).replace("${rt_dir}", str(rt_dir)),
+        encoding="utf-8",
+    )
+    local_override = rt_dir / "local.config"
+    local_override.write_text(
+        (
+            "process.executor = 'local'\n"
+            "executor.cpus = 8\n"
+            "executor.memory = 64.GB\n"
+            "process.beforeScript = ''\n"
+            "process.scratch = null\n"
+            "process.resourceLimits = [ cpus: 8, memory: 64.GB, time: 24.h ]\n"
+            "singularity.enabled = false\n"
+        ),
+        encoding="utf-8",
+    )
+    nf_proc = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "-w",
+            str(rt_dir / "work"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_proc.returncode == 0, f"Live retry probe failed:\n{nf_proc.stdout}\n{nf_proc.stderr}"
+    log_lines = (rt_dir / "retry.log").read_text(encoding="utf-8").splitlines()
+    by_key = {f"{ln.split(':')[0]}:{ln.split(':')[1]}": (int(ln.split(':')[2]), int(ln.split(':')[3])) for ln in log_lines}
+    assert by_key["R255:1"] == (4, 60)
+    assert by_key["R255:2"] == (4, 60), f"255 must not scale RAM/time: {by_key}"
+    assert by_key["R137:1"] == (4, 60)
+    assert by_key["R137:2"] == (8, 120), f"137 must scale RAM/time: {by_key}"
+    assert by_key["RMIX:1"] == (4, 60)
+    assert by_key["RMIX:2"] == (8, 120)
+    assert by_key["RMIX:3"] == (8, 120), f"137 -> 255 must retain scaled RAM/time: {by_key}"
 
 
 def test_t2_fa2_04_gadi_cli_override_gadi_project(tmp_path: Path) -> None:
@@ -398,18 +498,116 @@ def test_t2_fa2_04_gadi_cli_override_gadi_project(tmp_path: Path) -> None:
 
 
 def test_t2_fa2_05_gadi_singularity_binds_cover_all_storage_roots(tmp_path: Path) -> None:
-    """T2-FA2-05: Gadi Singularity binds cover all 5 storage roots and $PBS_JOBFS."""
+    """T2-FA2-05: Gadi Singularity excludes bk56, drops /g/data/xb25 from global runOptions, and scopes -B /g/data/xb25 strictly to the 9 xb25 processes."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     run_opts = str(cfg.get("singularity", {}).get("runOptions") or "")
     gadi_text = (REPO_ROOT / "conf" / "profiles" / "gadi.config").read_text(encoding="utf-8")
-    combined = f"{run_opts}\n{gadi_text}"
-    for root in ("/scratch/on47", "/g/data/on47", "/g/data/xb25", "/scratch/bk56", "/g/data/bk56", "PBS_JOBFS"):
-        assert root in combined, f"Singularity bind configuration missing '{root}'"
+
+    assert "bk56" not in run_opts and "bk56" not in gadi_text, "Dead bk56 project must be removed"
+    assert "/g/data/xb25" not in run_opts, (
+        f"/g/data/xb25 must be scoped per-process, not in global singularity.runOptions: {run_opts!r}"
+    )
+    for root in ("/scratch/on47", "/g/data/on47", "PBS_JOBFS"):
+        assert root in run_opts, f"Global singularity.runOptions missing '{root}': {run_opts!r}"
     assert "PBS_JOBFS" in str(cfg.get("singularity", {}).get("envWhitelist") or "")
+
+    xb25_procs = (
+        "PREFLIGHT",
+        "HPRC_DEPLETE",
+        "METACOXI_PROFILE",
+        "QC_SEX_AND_HOST_SUMMARY",
+        "UNASSEMBLED_KMER",
+        "UNASSEMBLED_VERIFY",
+        "BLASTN_CORE_NT",
+        "DIAMOND_BLASTP_NR",
+        "DIAMOND_BLASTX_NR",
+    )
+    non_xb25_procs = (
+        "HOST_DEPLETE",
+        "RPSBLAST_CDD",
+        "ASSEMBLE",
+        "RRNA_DEPLETE_RIBODETECTOR",
+        "GATHER_CONSENSUS",
+    )
+    all_procs = xb25_procs + non_xb25_procs
+
+    rt_dir = tmp_path / "xb25_scope_probe"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    proc_defs = "\n".join(
+        f"process {pname} {{\n"
+        "    exec:\n"
+        f"    println 'CONT_OPTS:{pname}=' + (task.containerOptions ?: 'NONE')\n"
+        f"    println 'QUEUE:{pname}=' + task.queue\n"
+        "}"
+        for pname in all_procs
+    )
+    wf_calls = "\n".join(f"    {pname}()" for pname in all_procs)
+    probe_nf = rt_dir / "probe_xb25.nf"
+    probe_nf.write_text(
+        f"nextflow.enable.dsl = 2\n{proc_defs}\nworkflow {{\n{wf_calls}\n}}\n",
+        encoding="utf-8",
+    )
+    local_override = rt_dir / "local.config"
+    local_override.write_text(
+        (
+            "process.executor = 'local'\n"
+            "executor.cpus = 48\n"
+            "executor.memory = 256.GB\n"
+            "process.beforeScript = ''\n"
+            "process.scratch = null\n"
+            "process.resourceLimits = [ cpus: 48, memory: 256.GB, time: 48.h ]\n"
+            "singularity.enabled = false\n"
+        ),
+        encoding="utf-8",
+    )
+    nf_proc = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "-w",
+            str(rt_dir / "work"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_proc.returncode == 0, f"xb25 scoping probe failed:\n{nf_proc.stdout}\n{nf_proc.stderr}"
+    cont_opts: dict[str, str] = {}
+    queues: dict[str, str] = {}
+    for line in nf_proc.stdout.splitlines():
+        if line.startswith("CONT_OPTS:"):
+            k, v = line[len("CONT_OPTS:") :].split("=", 1)
+            cont_opts[k.strip()] = v.strip()
+        elif line.startswith("QUEUE:"):
+            k, v = line[len("QUEUE:") :].split("=", 1)
+            queues[k.strip()] = v.strip()
+
+    for pname in xb25_procs:
+        assert "-B /g/data/xb25:/g/data/xb25" in cont_opts.get(pname, ""), (
+            f"Expected xb25 bind on {pname}, got {cont_opts.get(pname)!r}"
+        )
+    for pname in non_xb25_procs:
+        assert cont_opts.get(pname) == "NONE", (
+            f"Expected no /g/data/xb25 bind on {pname}, got {cont_opts.get(pname)!r}"
+        )
+    assert queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalsr", queues
+    assert queues.get("HOST_DEPLETE") == "normalbw", queues
 
 
 def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Path) -> None:
-    """T2-FA2-06: Runtime Gadi clusterOptions emits one comma-joined -l ncpus=...,mem=...MB,jobfs=...,storage=... without -P."""
+    """T2-FA2-06: Runtime Gadi clusterOptions separates -l ncpus=...,mem=...MB,jobfs=... and -l storage=... without -P or bk56."""
     rt_dir = tmp_path / "cluster_opts_probe"
     rt_dir.mkdir(parents=True, exist_ok=True)
     probe_nf = rt_dir / "probe_cluster_opts.nf"
@@ -468,15 +666,16 @@ def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Pat
     match = re.search(r"CLUSTER_OPTS=(.+)", proc.stdout)
     assert match is not None, f"Missing CLUSTER_OPTS in output:\n{proc.stdout}"
     opts = match.group(1).strip()
-    assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 1, f"Expected single -l in clusterOptions: {opts!r}"
+    assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 2, f"Expected two -l flags in clusterOptions: {opts!r}"
     assert "-P" not in opts, f"Unexpected -P in clusterOptions: {opts!r}"
+    assert "bk56" not in opts, f"Dead bk56 in clusterOptions: {opts!r}"
     assert re.match(
-        r"^-l\s+ncpus=16,mem=131072MB,jobfs=20GB,storage=scratch/on47\+gdata/on47\+gdata/xb25\+scratch/bk56\+gdata/bk56$",
+        r"^-l\s+ncpus=16,mem=131072MB,jobfs=20GB\s+-l\s+storage=scratch/on47\+gdata/on47\+gdata/xb25$",
         opts,
     ), f"Unexpected clusterOptions format: {opts!r}"
     q_match = re.search(r"QUEUE_VAL=(.+)", proc.stdout)
     assert q_match is not None and q_match.group(1).strip() == "normalbw", (
-        f"Expected 192.GB DIAMOND attempt 1 to route to normalbw, got {q_match.group(1) if q_match else None!r}"
+        f"Expected 128.GB DIAMOND attempt 1 to route to normalbw, got {q_match.group(1) if q_match else None!r}"
     )
 
 

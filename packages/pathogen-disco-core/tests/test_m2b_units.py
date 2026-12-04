@@ -1120,7 +1120,7 @@ def test_exporter_m2b_banners_sex_na_columns_and_segregation(tmp_path: Path) -> 
     ]
     # Verify _is_tier1_alert & _is_commensal_or_background helpers
     model_calls = [TaxonSummaryCall.model_validate(c) for c in calls]
-    assert _is_tier1_alert(model_calls[0]) is False  # high-confidence assembled -> Actionable!
+    assert _is_tier1_alert(model_calls[0]) is True  # P0 #2: assembled is_tier1_alert=True counts as Tier-1 alert
     assert _is_tier1_alert(model_calls[1]) is True  # TRACE_ALERT_REVIEW -> Tier-1 Alert Review
     assert _is_commensal_or_background(model_calls[2]) is True  # DETECTED_ORGANISM
     assert _is_commensal_or_background(model_calls[3]) is True  # BACKGROUND_EUKARYOTE

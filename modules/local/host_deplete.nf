@@ -44,7 +44,6 @@ process HOST_DEPLETE {
     def host_spec = resolved_entry ? resolved_entry.value : null
     def host_prefix = host_spec?.hostile_masked_bowtie2_prefix ?: ''
     def input_mode = meta.input_type ?: 'rna'
-    def bbmap_xmx_mb = Math.max(2048, ((task.memory?.toMega() ?: 4096) * 0.70) as int)
     """
     set -euo pipefail
     if [ -z "${host_prefix}" ] || { [ ! -s "${host_prefix}.1.bt2" ] && [ ! -s "${host_prefix}.1.bt2l" ]; }; then
@@ -67,15 +66,10 @@ process HOST_DEPLETE {
     filter_host_bam.py \\
         --in-bam host_collated.bam \\
         --mode "${input_mode}" \\
-        --out-host-bam host_aligned.bam \\
         --out-nonhost-bam nonhost_raw.bam \\
+        --out-pileup "${meta.id}_host.pileup.tsv" \\
         --threads ${task.cpus}
     rm -f host_collated.bam
-
-    samtools sort -@ ${task.cpus} -o host_sorted.bam host_aligned.bam
-    rm -f host_aligned.bam
-    pileup.sh -Xmx${bbmap_xmx_mb}m in=host_sorted.bam out="${meta.id}_host.pileup.tsv" overwrite=true
-    rm -f host_sorted.bam
 
     samtools collate -@ ${task.cpus} -u -O nonhost_raw.bam nonhost_col_tmp | \\
         samtools fastq -@ ${task.cpus} -F 256 \\

@@ -19,7 +19,7 @@ import yaml
 from pydantic import BaseModel, Field, ValidationError
 
 from pathogen_disco import __version__
-from pathogen_disco.schemas.config import InputType, ReadLayout, RunConfig, RunMode
+from pathogen_disco.schemas.config import InputType, ReadLayout, RunConfig, RunMode, SpecimenClass
 from pathogen_disco.schemas.manifest import (
     JOBFS_HEADROOM_GB,
     DatabaseEntry,
@@ -379,6 +379,7 @@ def run_preflight(
     mode: RunMode | None = None,
     input_type: InputType | None = None,
     host: str | None = None,
+    specimen_class: SpecimenClass | None = None,
     db_override_path: Path | None = None,
     site_root: str | None = None,
     check_gadi: bool = False,
@@ -411,6 +412,7 @@ def run_preflight(
             mode=mode or RunMode.CLINICAL,
             input_type=input_type or InputType.RNA,
             host=host,
+            specimen_class=specimen_class or SpecimenClass.UNSPECIFIED,
             stage_core_nt_to_jobfs=stage_core_nt_to_jobfs,
         )
     else:
@@ -429,6 +431,10 @@ def run_preflight(
                 config_data["input_type"] = input_type.value
             if host is not None:
                 config_data["host"] = host
+            if specimen_class is not None and (
+                specimen_class != SpecimenClass.UNSPECIFIED or "specimen_class" not in config_data
+            ):
+                config_data["specimen_class"] = specimen_class.value
             if stage_core_nt_to_jobfs:
                 config_data["stage_core_nt_to_jobfs"] = True
 
@@ -445,6 +451,7 @@ def run_preflight(
                         "mode": config.mode.value,
                         "input_type": config.input_type.value,
                         "host": config.host,
+                        "specimen_class": config.specimen_class.value,
                     },
                 )
             )
@@ -456,6 +463,7 @@ def run_preflight(
                 mode=mode or RunMode.CLINICAL,
                 input_type=input_type or InputType.RNA,
                 host=host,
+                specimen_class=specimen_class or SpecimenClass.UNSPECIFIED,
                 stage_core_nt_to_jobfs=stage_core_nt_to_jobfs,
             )
 
@@ -1234,6 +1242,21 @@ def run_preflight(
     exit_code = 1 if any(c.status == "FAIL" for c in checks) else 0
     timestamp_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    effective_prov_specimen_class = config.specimen_class
+    if effective_prov_specimen_class == SpecimenClass.UNSPECIFIED and rows:
+        row_spec_classes = {
+            row.get("specimen_class", "").strip().lower()
+            for row in rows
+            if row.get("specimen_class")
+        }
+        valid_non_unspec = {
+            sc
+            for sc in row_spec_classes
+            if sc in {SpecimenClass.STERILE.value, SpecimenClass.NON_STERILE.value}
+        }
+        if len(valid_non_unspec) == 1 and row_spec_classes == valid_non_unspec:
+            effective_prov_specimen_class = SpecimenClass(next(iter(valid_non_unspec)))
+
     report_payload: dict[str, Any] = {
         "schema_version": "2.0",
         "status": "PASS" if exit_code == 0 else "FAIL",
@@ -1243,6 +1266,7 @@ def run_preflight(
         "manifest_sha256": manifest_sha256,
         "mode": config.mode.value,
         "input_type": config.input_type.value,
+        "specimen_class": effective_prov_specimen_class.value,
         "host": effective_host,
         "n_samples": len(rows),
         "skipped_optional_dbs": skipped_optional_dbs,
@@ -1274,7 +1298,7 @@ def run_preflight(
             preflight_passed=(exit_code == 0),
             mode=config.mode,
             input_type=config.input_type,
-            specimen_class=config.specimen_class,
+            specimen_class=effective_prov_specimen_class,
             batch_incomplete=False,
             skipped_optional_dbs=skipped_optional_dbs,
             container_digests=container_digests,

@@ -7,7 +7,7 @@ import gzip
 import json
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,8 +28,10 @@ from pathogen_disco.consensus.lca import (
     MergedHit,
     ModalityPlacement,
     check_pre_quarantine,
+    hit_matches_blocklist,
     infer_parent_contig,
     merge_multi_hsp_hits,
+    normalize_blocked_accessions,
     place_modality_hits,
 )
 from pathogen_disco.consensus.taxdump import (
@@ -38,11 +40,15 @@ from pathogen_disco.consensus.taxdump import (
     canonical_species_taxid,
     classify_kingdom_group,
     compile_watchlist_taxids,
+    is_clinical_bacteriophage,
+    is_clinical_curated_virus,
+    is_clinical_human_parasite,
     is_descendant_or_equal,
     lineage_has_name_or_taxid,
     load_taxdump,
     match_taxid_against_watchlist,
     name_of,
+    phylum_of,
     rank_of,
     resolve_taxid,
     strict_lca,
@@ -82,9 +88,76 @@ from pathogen_disco.schemas.reports import (
 
 RRNA_TITLE_RE = re.compile(
     r"(?:\b(?:12s|16s|18s|23s|26s|28s|5\.8s|its1|its2|ssu|lsu|mt-?rrna|rrna)\b|"
+    r"\binternal\s+transcribed\s+spacer\b|"
     r"5s\s+r(?:ibosomal\s+)?rna|(?:small|large)\s+subunit\s+ribosomal|ribosomal\s+rna)",
     re.IGNORECASE,
 )
+
+_BUILTIN_BLOCKED_ACCESSIONS: frozenset[str] = normalize_blocked_accessions(
+    {
+        "OD957322.1",
+        "OD957740.1",
+        "MBX4378110.1",
+        "ETN79591.1",
+        "VDP97579.1",
+    }
+)
+
+_CATCHALL_VIRAL_TAXIDS: frozenset[int] = frozenset({10239, 12429, 12333})
+
+
+def _max_homopolymer_run(seq_upper: str) -> int:
+    if not seq_upper:
+        return 0
+    best = 1
+    cur = 1
+    prev = seq_upper[0]
+    for ch in seq_upper[1:]:
+        if ch == prev and ch in {"A", "C", "G", "T"}:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            prev = ch
+            cur = 1
+    return best
+
+
+def _kmer_shannon_entropy(seq_upper: str, k: int) -> float:
+    n = len(seq_upper) - k + 1
+    if n <= 0:
+        return 0.0
+    counts = Counter(seq_upper[i : i + k] for i in range(n))
+    inv_n = 1.0 / float(n)
+    return -sum((cnt * inv_n) * math.log2(cnt * inv_n) for cnt in counts.values())
+
+
+def _is_low_complexity_or_tandem_repeat(seq: str) -> tuple[bool, str | None, int]:
+    """Detect satellite tandem repeats, low-entropy sequences, and long homopolymers."""
+    if len(seq) < 80:
+        return (False, None, 0)
+    sub = seq[:4000].upper()
+    max_hp = _max_homopolymer_run(sub)
+    h2 = _kmer_shannon_entropy(sub, 2)
+    h3 = _kmer_shannon_entropy(sub, 3)
+    if max_hp >= 20 and (max_hp >= 0.20 * len(sub) or h3 < 4.50):
+        return (True, "homopolymer_run", max_hp)
+    if h2 < 3.00 and h3 < 4.30:
+        return (True, "low_nucleotide_entropy", max_hp)
+    n5 = len(sub) - 4
+    if n5 > 0:
+        k5_counts = Counter(sub[i : i + 5] for i in range(n5))
+        top3_5mer_frac = sum(cnt for _k, cnt in k5_counts.most_common(3)) / float(n5)
+    else:
+        top3_5mer_frac = 0.0
+    max_tandem_frac = max(
+        sum(1 for a, b in zip(sub[p:], sub[:-p], strict=False) if a == b) / float(len(sub) - p)
+        for p in range(1, 13)
+        if len(sub) > p
+    )
+    if max_tandem_frac >= 0.50 and h3 < 4.60 and top3_5mer_frac >= 0.18:
+        return (True, "tandem_repeat_satellite", max_hp)
+    return (False, None, max_hp)
 
 HOST_TE_TITLE_RE = re.compile(
     r"\b(?:line-?1|sine|ltr|erv|endogenous\s+retrovirus|retrotransposon|transposon)\b",
@@ -664,14 +737,31 @@ def _detect_spatial_chimera(
         if (max_d / min_d) > cfg.chimera_coverage_jump_ratio or zero_span:
             has_cov_breakpoint = True
 
-    # Collect high-confidence interval hits on contig coordinates
+    # Collect high-confidence top-band interval hits on contig coordinates
     iv_hits: list[tuple[int, int, KingdomGroup, MergedHit]] = []
+    nt_candidates: list[MergedHit] = []
     for h in c_nt:
         if h.S_nr < cfg.chimera_min_bitscore or h.pident < 80.0:
             continue
         iv_len = h.qend - h.qstart + 1
         if iv_len < cfg.chimera_min_window_bp:
             continue
+        nt_candidates.append(h)
+
+    nt_candidates.sort(key=lambda h: (-round(h.S_nr, 6), h.qstart, h.qend, h.sseqid))
+    kept_nt: list[MergedHit] = []
+    for h in nt_candidates:
+        len_h = max(1, h.qend - h.qstart + 1)
+        suppressed = False
+        for k in kept_nt:
+            ov = max(0, min(h.qend, k.qend) - max(h.qstart, k.qstart) + 1)
+            len_k = max(1, k.qend - k.qstart + 1)
+            if ov >= 0.50 * min(len_h, len_k) and h.S_nr < cfg.synthetic_top_band_frac * k.S_nr:
+                suppressed = True
+                break
+        if suppressed:
+            continue
+        kept_nt.append(h)
         for raw_tid in h.parsed_taxids:
             res_tid, _ = resolve_taxid(raw_tid, taxdump)
             kg = classify_kingdom_group(res_tid, taxdump)
@@ -679,6 +769,7 @@ def _detect_spatial_chimera(
                 iv_hits.append((h.qstart, h.qend, kg, h))
                 break
 
+    nr_by_orf: dict[str, list[tuple[tuple[int, int], MergedHit]]] = defaultdict(list)
     for h in c_nr:
         if h.S_nr < cfg.chimera_min_bitscore or h.pident < 60.0:
             continue
@@ -688,22 +779,83 @@ def _detect_spatial_chimera(
         iv_len = coords[1] - coords[0] + 1
         if iv_len < cfg.chimera_min_window_bp:
             continue
-        for raw_tid in h.parsed_taxids:
-            res_tid, _ = resolve_taxid(raw_tid, taxdump)
-            kg = classify_kingdom_group(res_tid, taxdump)
-            if kg != KingdomGroup.UNCLASSIFIED:
-                iv_hits.append((coords[0], coords[1], kg, h))
-                break
+        nr_by_orf[h.qseqid].append((coords, h))
+
+    for _orf_id, orf_items in nr_by_orf.items():
+        b_max_orf = max(h.S_nr for _coords, h in orf_items)
+        for coords, h in orf_items:
+            if h.S_nr < cfg.synthetic_top_band_frac * b_max_orf:
+                continue
+            for raw_tid in h.parsed_taxids:
+                res_tid, _ = resolve_taxid(raw_tid, taxdump)
+                kg = classify_kingdom_group(res_tid, taxdump)
+                if kg != KingdomGroup.UNCLASSIFIED:
+                    iv_hits.append((coords[0], coords[1], kg, h))
+                    break
 
     if len(iv_hits) < 2:
         return (False, has_cov_breakpoint, [])
 
+    # Merge intervals across ALL non-UNCLASSIFIED kingdoms BEFORE host exclusion
+    all_by_kg: dict[KingdomGroup, list[tuple[int, int]]] = defaultdict(list)
+    for s, e, kg, _ in sorted(iv_hits, key=lambda x: (x[0], x[1])):
+        if kg == KingdomGroup.UNCLASSIFIED:
+            continue
+        all_by_kg[kg].append((s, e))
+
+    all_merged_by_kg: list[tuple[int, int, KingdomGroup]] = []
+    for kg, spans in all_by_kg.items():
+        cur_merged: list[tuple[int, int]] = []
+        for s, e in sorted(spans):
+            if not cur_merged:
+                cur_merged.append((s, e))
+                continue
+            ps, pe = cur_merged[-1]
+            if s <= pe:
+                cur_merged[-1] = (ps, max(pe, e))
+            else:
+                cur_merged.append((s, e))
+        for ms, me in cur_merged:
+            all_merged_by_kg.append((ms, me, kg))
+
+    all_merged_by_kg.sort(
+        key=lambda x: (
+            -(x[1] - x[0]),
+            x[0],
+            x[1],
+            0 if x[2] == KingdomGroup.VIRUSES else 1,
+            x[2].value,
+        )
+    )
+    all_dedup_segments: list[tuple[int, int, KingdomGroup]] = []
+    seen_bounds: set[tuple[int, int]] = set()
+    for ms, me, kg in all_merged_by_kg:
+        if (ms, me) in seen_bounds:
+            continue
+        seg_len_cur = max(1, me - ms + 1)
+        duplicate_overlap = False
+        for prev_s, prev_e, _prev_kg in all_dedup_segments:
+            ov = max(0, min(me, prev_e) - max(ms, prev_s) + 1)
+            if ov <= 0:
+                continue
+            prev_len = max(1, prev_e - prev_s + 1)
+            if (ov / float(min(seg_len_cur, prev_len))) >= 0.80:
+                duplicate_overlap = True
+                break
+        if duplicate_overlap:
+            continue
+        seen_bounds.add((ms, me))
+        all_dedup_segments.append((ms, me, kg))
+
+    if len(all_dedup_segments) < 2 or len({kg for _, _, kg in all_dedup_segments}) < 2:
+        return (False, has_cov_breakpoint, [])
+
     # Check if any pair of non-overlapping intervals belong to different broad kingdoms
     found_pair = False
-    for i in range(len(iv_hits)):
-        s1, e1, kg1, _ = iv_hits[i]
-        for j in range(i + 1, len(iv_hits)):
-            s2, e2, kg2, _ = iv_hits[j]
+    for i in range(len(all_dedup_segments)):
+        s1, e1, kg1 = all_dedup_segments[i]
+        for j in range(i + 1, len(all_dedup_segments)):
+            s2, e2, kg2 = all_dedup_segments[j]
             ov = max(0, min(e1, e2) - max(s1, s2) + 1)
             if ov >= cfg.chimera_max_overlap_bp:
                 continue
@@ -723,50 +875,11 @@ def _detect_spatial_chimera(
     if not found_pair:
         return (False, has_cov_breakpoint, [])
 
-    # Merge overlapping non-host intervals per broad kingdom group for optional split rescue
-    by_kg: dict[KingdomGroup, list[tuple[int, int]]] = defaultdict(list)
-    for s, e, kg, _ in sorted(iv_hits, key=lambda x: (x[0], x[1])):
-        if kg in {KingdomGroup.HOST_METAZOA, KingdomGroup.OTHER_EUK, KingdomGroup.UNCLASSIFIED}:
-            continue
-        by_kg[kg].append((s, e))
-
-    merged_by_kg: list[tuple[int, int, KingdomGroup]] = []
-    for kg, spans in by_kg.items():
-        cur_merged: list[tuple[int, int]] = []
-        for s, e in sorted(spans):
-            if not cur_merged:
-                cur_merged.append((s, e))
-                continue
-            ps, pe = cur_merged[-1]
-            if s <= pe:
-                cur_merged[-1] = (ps, max(pe, e))
-            else:
-                cur_merged.append((s, e))
-        for ms, me in cur_merged:
-            merged_by_kg.append((ms, me, kg))
-
-    merged_by_kg.sort(
-        key=lambda x: (x[0], x[1], 0 if x[2] == KingdomGroup.VIRUSES else 1, x[2].value)
-    )
-    dedup_segments: list[tuple[int, int, KingdomGroup]] = []
-    seen_bounds: set[tuple[int, int]] = set()
-    for ms, me, kg in merged_by_kg:
-        if (ms, me) in seen_bounds:
-            continue
-        seg_len_cur = max(1, me - ms + 1)
-        duplicate_overlap = False
-        for prev_s, prev_e, _prev_kg in dedup_segments:
-            ov = max(0, min(me, prev_e) - max(ms, prev_s) + 1)
-            if ov <= 0:
-                continue
-            prev_len = max(1, prev_e - prev_s + 1)
-            if (ov / float(min(seg_len_cur, prev_len))) >= 0.80:
-                duplicate_overlap = True
-                break
-        if duplicate_overlap:
-            continue
-        seen_bounds.add((ms, me))
-        dedup_segments.append((ms, me, kg))
+    dedup_segments = [
+        seg
+        for seg in all_dedup_segments
+        if seg[2] not in {KingdomGroup.HOST_METAZOA, KingdomGroup.OTHER_EUK, KingdomGroup.UNCLASSIFIED}
+    ]
 
     split_segments: list[tuple[int, int, list[MergedHit], list[MergedHit]]] = []
     for s, e, _kg in dedup_segments:
@@ -849,8 +962,10 @@ def _reconcile_modalities(
     resolved_cdd: Sequence[ResolvedCddDomain] = (),
     contig_cdd_rows: Sequence[Mapping[str, Any]] | None = None,
     taxdump: TaxDumpIndex,
+    cfg: RunConfig | None = None,
 ) -> tuple[ModalityPlacement, EvidenceBasis, list[str], list[str]]:
     """Reconcile NT and NR placements (Track 3 Math Patch 4: v2.1 Case 2 fix)."""
+    eff_cfg = cfg if cfg is not None else RunConfig()
     warnings: list[str] = []
     trace: list[str] = []
     if p_nt is not None and p_nr is not None:
@@ -872,7 +987,34 @@ def _reconcile_modalities(
                 chosen = p_nr
                 trace.append("COMPATIBLE_NR_ANCESTOR_SELECTED")
         elif is_descendant_or_equal(p_nr.best_taxid, p_nt.best_taxid, taxdump):
-            chosen = p_nr if not p_nt.strong_nt else p_nt
+            species_ranks = {"species", "subspecies", "strain", "serotype"}
+            if not p_nt.strong_nt:
+                chosen = p_nr
+            elif (
+                p_nt.kingdom_group == KingdomGroup.VIRUSES
+                and p_nr.kingdom_group == KingdomGroup.VIRUSES
+                and rank_of(p_nr.best_taxid, taxdump) in species_ranks
+                and rank_of(p_nt.best_taxid, taxdump) not in species_ranks
+                and p_nr.support_fraction >= eff_cfg.clinical_support_species
+                and p_nr.best_pident >= eff_cfg.clinical_nr_pident
+                and p_nt.best_pident >= 94.0
+            ):
+                nr_sp = canonical_species_taxid(p_nr.best_taxid, taxdump)
+                min_delta = max(
+                    eff_cfg.min_delta_bitscore_runner_up_abs,
+                    eff_cfg.min_delta_bitscore_runner_up_frac * p_nt.best_bitscore,
+                )
+                competing_nt_sp = any(
+                    sp != nr_sp and bits >= (p_nt.best_bitscore - min_delta)
+                    for sp, bits in p_nt.species_best_bitscore.items()
+                )
+                if not competing_nt_sp:
+                    chosen = p_nr
+                    trace.append("VIRAL_NR_SPECIES_CONSOLIDATED")
+                else:
+                    chosen = p_nt
+            else:
+                chosen = p_nt
         else:
             effective_cdd = resolved_cdd
             if not effective_cdd and contig_cdd_rows:
@@ -917,6 +1059,11 @@ def _reconcile_modalities(
                 KingdomGroup.VIRUSES,
             } and has_viral_cdd:
                 trace.append("PROPHAGE_OR_INTEGRATED_VIRAL_CONTEXT")
+            elif (
+                p_nt.kingdom_group == p_nr.kingdom_group
+                and p_nt.kingdom_group != KingdomGroup.UNCLASSIFIED
+            ):
+                trace.append("INTRA_KINGDOM_LINEAGE_DISAGREEMENT")
             else:
                 trace.append("CONFLICT_CROSS_KINGDOM")
     elif p_nt is not None:
@@ -1326,11 +1473,12 @@ def run_consensus(
         contig_orf_ids[h.contig_id].add(canonical_orf_id.get(h.qseqid, h.qseqid))
 
     # Side-channel lookup maps
-    blocked_accessions: frozenset[str] = (
-        frozenset(str(x) for x in blocklist_df["accession"].to_list())
+    loaded_blocked = (
+        normalize_blocked_accessions([str(x) for x in blocklist_df["accession"].to_list()])
         if blocklist_df is not None and blocklist_df.height > 0
         else frozenset()
     )
+    blocked_accessions: frozenset[str] = _BUILTIN_BLOCKED_ACCESSIONS | loaded_blocked
 
     univec_by_contig: dict[str, list[dict[str, Any]]] = defaultdict(list)
     if univec_df is not None and univec_df.height > 0:
@@ -1522,14 +1670,14 @@ def run_consensus(
             continue
 
         # 2. Blocklist & Dfam Host Repeat Screen
-        had_blocked_hit = any(h.sseqid in blocked_accessions for h in all_c)
+        had_blocked_hit = any(hit_matches_blocklist(h.sseqid, blocked_accessions) for h in all_c)
         repeat_flagged = any(
             float(r["pident"]) >= cfg.host_repeat_min_pident
             or float(r["coverage_pct"]) >= cfg.host_repeat_min_pident
             for r in repeat_by_contig.get(cid, [])
         )
-        c_nt_clean = [h for h in c_nt if h.sseqid not in blocked_accessions]
-        c_nr_clean = [h for h in c_nr if h.sseqid not in blocked_accessions]
+        c_nt_clean = [h for h in c_nt if not hit_matches_blocklist(h.sseqid, blocked_accessions)]
+        c_nr_clean = [h for h in c_nr if not hit_matches_blocklist(h.sseqid, blocked_accessions)]
 
         # 3. Spatial Chimera Detection
         is_chimera, has_cov_breakpoint, split_segments = _detect_spatial_chimera(
@@ -1696,6 +1844,7 @@ def run_consensus(
                         seg_p_nr,
                         resolved_cdd=daughter_resolved_cdd,
                         taxdump=taxdump,
+                        cfg=cfg,
                     )
                     if seg_p.best_taxid is None:
                         continue
@@ -1704,7 +1853,10 @@ def run_consensus(
                     pending_daughters.append(
                         {
                             "daughter_cid": daughter_cid,
+                            "seg_start": seg_start,
+                            "seg_end": seg_end,
                             "seg_len": seg_len,
+                            "seg_nt_adj": seg_nt_adj,
                             "seg_p_nt": seg_p_nt,
                             "seg_p_nr": seg_p_nr,
                             "seg_p": seg_p,
@@ -1736,28 +1888,156 @@ def run_consensus(
                         for idx in rem_order[:rem_reads]:
                             alloc_reads[idx] += 1
 
+                    parent_rdna = rdna_by_contig.get(cid, [])
                     for idx, d_info in enumerate(pending_daughters):
                         frac = fracs[idx]
                         daughter_cid = d_info["daughter_cid"]
+                        seg_start = int(d_info["seg_start"])
+                        seg_end = int(d_info["seg_end"])
                         seg_len = d_info["seg_len"]
+                        seg_nt_adj = d_info["seg_nt_adj"]
                         seg_p_nt = d_info["seg_p_nt"]
                         seg_p_nr = d_info["seg_p_nr"]
                         seg_p = d_info["seg_p"]
                         seg_basis = d_info["seg_basis"]
-                        seg_rec_warnings = d_info["seg_rec_warnings"]
-                        seg_rec_trace = d_info["seg_rec_trace"]
+                        seg_rec_warnings = list(d_info["seg_rec_warnings"])
+                        seg_rec_trace = list(d_info["seg_rec_trace"])
                         daughter_resolved_cdd = d_info["daughter_resolved_cdd"]
                         daughter_cdd_ids = _dedup_list([d.label for d in daughter_resolved_cdd])
                         contig_resolved_cdd[daughter_cid] = daughter_resolved_cdd
                         contig_orf_ids[daughter_cid] = d_info["daughter_orfs"]
                         contig_placements[daughter_cid] = (seg_p_nt, seg_p_nr)
-                        d_wl_match = _watchlist_match(seg_p.best_taxid)
+
+                        daughter_viral_hallmark = any(
+                            d.is_viral_hallmark for d in daughter_resolved_cdd
+                        )
+                        inherited_rdna: list[dict[str, Any]] = []
+                        if (
+                            parent_rdna
+                            and seg_p.kingdom_group != KingdomGroup.VIRUSES
+                            and not daughter_viral_hallmark
+                        ):
+                            for r_row in parent_rdna:
+                                if "start" in r_row and "end" in r_row and r_row["start"] is not None and r_row["end"] is not None:
+                                    ov_bp = max(
+                                        0,
+                                        min(seg_end, int(r_row["end"]))
+                                        - max(seg_start, int(r_row["start"]))
+                                        + 1,
+                                    )
+                                    if ov_bp <= 0:
+                                        continue
+                                    cov_f = min(1.0, ov_bp / float(max(1, seg_len)))
+                                    inherited_rdna.append(
+                                        {
+                                            **r_row,
+                                            "contig_id": daughter_cid,
+                                            "aligned_bp": ov_bp,
+                                            "contig_cov_frac": cov_f,
+                                        }
+                                    )
+                                elif (
+                                    any(RRNA_TITLE_RE.search(h.stitle) for h in seg_nt_adj)
+                                    or (seg_len / float(max(1, contig_len))) >= 0.80
+                                ):
+                                    ov_bp = min(seg_len, int(r_row["aligned_bp"]))
+                                    cov_f = min(1.0, ov_bp / float(max(1, seg_len)))
+                                    inherited_rdna.append(
+                                        {
+                                            **r_row,
+                                            "contig_id": daughter_cid,
+                                            "aligned_bp": ov_bp,
+                                            "contig_cov_frac": cov_f,
+                                        }
+                                    )
+                        if inherited_rdna:
+                            rdna_by_contig[daughter_cid] = inherited_rdna
+
+                        d_top_nt = (
+                            seg_p_nt.h_near_hits
+                            if (seg_p_nt is not None and seg_p_nt.h_near_hits)
+                            else seg_nt_adj
+                        )
+                        d_weak_nr = (seg_p_nr is None) or (
+                            seg_p_nr.n_distinct_orfs <= 1
+                            and seg_p_nr.best_bitscore < 120.0
+                            and seg_len <= 2500
+                        )
+                        d_rrna_title_all = bool(seg_nt_adj) and all(
+                            RRNA_TITLE_RE.search(h.stitle) for h in seg_nt_adj
+                        )
+                        d_rrna_top_dom = (
+                            bool(d_top_nt)
+                            and d_weak_nr
+                            and not daughter_viral_hallmark
+                            and sum(1 for h in d_top_nt if RRNA_TITLE_RE.search(h.stitle))
+                            >= (len(d_top_nt) / 2.0)
+                            and any(RRNA_TITLE_RE.search(h.stitle) for h in d_top_nt)
+                        )
+                        daughter_is_rrna = (
+                            any(
+                                float(r["contig_cov_frac"]) >= cfg.rrna_marker_min_cov_frac
+                                for r in inherited_rdna
+                            )
+                            or (d_rrna_title_all and not daughter_viral_hallmark and d_weak_nr)
+                            or d_rrna_top_dom
+                        )
+                        d_final_taxid = seg_p.best_taxid
+                        d_final_name = seg_p.best_name
+                        d_final_rank = seg_p.best_rank
+                        d_final_kg = seg_p.kingdom_group
+                        if daughter_is_rrna:
+                            seg_basis = EvidenceBasis.RRNA_MARKER_ONLY
+                            seg_rec_warnings.extend(
+                                ["conserved_rrna_marker", "uncorroborated_marker_only"]
+                            )
+                            if (
+                                cfg.strict_rrna_marker_cap
+                                and d_final_taxid is not None
+                                and d_final_rank in {"species", "subspecies", "strain", "serotype"}
+                            ):
+                                d_path = ancestor_path(d_final_taxid, taxdump)
+                                d_capped: int | None = None
+                                for anc in reversed(d_path[:-1]):
+                                    if rank_of(anc, taxdump) in {"genus", "family"}:
+                                        d_capped = anc
+                                        break
+                                if d_capped is not None:
+                                    d_final_taxid = d_capped
+                                    d_final_name = name_of(d_capped, taxdump)
+                                    d_final_rank = rank_of(d_capped, taxdump)
+                                    d_final_kg = classify_kingdom_group(d_capped, taxdump)
+
+                        d_is_phage = (
+                            mode == RunMode.CLINICAL
+                            and d_final_kg == KingdomGroup.VIRUSES
+                            and is_clinical_bacteriophage(
+                                d_final_taxid, taxdump, name_or_title=seg_p.top_title
+                            )
+                        )
+                        d_wl_match = _watchlist_match(d_final_taxid)
+                        d_is_tier1 = (d_wl_match is not None) and (not d_is_phage)
+                        if mode == RunMode.CLINICAL:
+                            d_is_curated = (not d_is_phage) and (
+                                d_is_tier1
+                                or (
+                                    d_final_kg == KingdomGroup.VIRUSES
+                                    and is_clinical_curated_virus(d_final_taxid, taxdump)
+                                )
+                                or (
+                                    d_final_kg == KingdomGroup.EUK_PARASITE
+                                    and is_clinical_human_parasite(d_final_taxid, taxdump)
+                                )
+                            )
+                        else:
+                            d_is_curated = d_is_tier1
+
                         d_trace = _dedup_list(
                             [
                                 *chimera_trace,
                                 *seg_rec_trace,
                                 "SPLIT_DAUGHTER_RESCUE",
-                                *([f"TIER1_ALERT:{d_wl_match}"] if d_wl_match is not None else []),
+                                *([f"TIER1_ALERT:{d_wl_match}"] if d_is_tier1 else []),
                             ]
                         )
 
@@ -1798,13 +2078,18 @@ def run_consensus(
                                 coverage_breadth_pct=cov_breadth,
                                 read_dispersion_kmer_bins=disp_bins,
                                 is_chimeric_suspect=True,
+                                is_rrna_or_its_locus=daughter_is_rrna,
                                 cdd_domains=daughter_cdd_ids,
-                                final_taxid=seg_p.best_taxid,
-                                final_name=seg_p.best_name,
-                                final_rank=seg_p.best_rank,
-                                final_kingdom_group=seg_p.kingdom_group,
-                                ictv_binomial=taxdump.ictv_binomials.get(seg_p.best_taxid),
-                                subgenus=subgenus_of(seg_p.best_taxid, taxdump),
+                                final_taxid=d_final_taxid,
+                                final_name=d_final_name,
+                                final_rank=d_final_rank,
+                                final_kingdom_group=d_final_kg,
+                                ictv_binomial=taxdump.ictv_binomials.get(d_final_taxid)
+                                if d_final_taxid
+                                else None,
+                                subgenus=subgenus_of(d_final_taxid, taxdump)
+                                if d_final_taxid
+                                else None,
                                 top_reference_accession=seg_p.top_accession,
                                 top_reference_title=seg_p.top_title,
                                 taxid_resolution_status=seg_p.resolution_status,
@@ -1825,8 +2110,8 @@ def run_consensus(
                                 decision_trace=d_trace,
                                 mode=mode,
                                 specimen_class=specimen_class,
-                                is_curated_pathogen=(d_wl_match is not None),
-                                is_tier1_alert=(d_wl_match is not None),
+                                is_curated_pathogen=d_is_curated,
+                                is_tier1_alert=d_is_tier1,
                             )
                         )
             continue
@@ -1850,6 +2135,59 @@ def run_consensus(
             if c_nr_clean
             else None
         )
+
+        algo_low_comp, algo_reason, _algo_max_hp = _is_low_complexity_or_tandem_repeat(
+            contigs_by_id.get(cid, "")
+        )
+        algo_repeat_flagged = algo_low_comp and p_nr is None and not resolved_cdd
+        if algo_repeat_flagged:
+            rep_p = p_nt or p_nr
+            rep_tid = rep_p.best_taxid if rep_p is not None else None
+            contig_records.append(
+                ContigDecisionRecord(
+                    sample_id=sample_id,
+                    contig_id=cid,
+                    contig_len_bp=contig_len,
+                    mapped_reads=mapped_reads,
+                    rpm_total_reads=rpm_total,
+                    tpm_nonhost=tpm_nonhost,
+                    mean_depth=mean_depth,
+                    host_autosomal_median_depth=host_autosomal_median_depth,
+                    coverage_breadth_pct=cov_breadth,
+                    read_dispersion_kmer_bins=disp_bins,
+                    is_db_contaminant_or_host_repeat=True,
+                    cdd_domains=cdd_ids,
+                    amr_genes=contig_amr,
+                    final_taxid=rep_tid,
+                    final_name=name_of(rep_tid, taxdump)
+                    if rep_tid
+                    else "Low-complexity / tandem repeat",
+                    final_rank=rank_of(rep_tid, taxdump) if rep_tid else "none",
+                    final_kingdom_group=(
+                        classify_kingdom_group(rep_tid, taxdump)
+                        if rep_tid
+                        else KingdomGroup.UNCLASSIFIED
+                    ),
+                    subgenus=subgenus_of(rep_tid, taxdump) if rep_tid else None,
+                    top_reference_accession=rep_p.top_accession if rep_p is not None else None,
+                    top_reference_title=rep_p.top_title if rep_p is not None else None,
+                    confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+                    quarantine_status=QuarantineStatus.DB_CONTAMINANT_OR_REPEAT,
+                    evidence_basis=EvidenceBasis.CONTIG_NT_ONLY
+                    if c_nt_clean
+                    else (EvidenceBasis.CONTIG_NR_ONLY if c_nr_clean else EvidenceBasis.NO_HIT),
+                    support_fraction=round(rep_p.support_fraction, 4) if rep_p else 1.0,
+                    warnings=_dedup_list(
+                        ["algorithmic_tandem_repeat_or_low_entropy", algo_reason or "repeat"]
+                    ),
+                    decision_trace=["ALGORITHMIC_REPEAT_QUARANTINE"],
+                    mode=mode,
+                    specimen_class=specimen_class,
+                    is_curated_pathogen=False,
+                    is_tier1_alert=False,
+                )
+            )
+            continue
 
         # If blocklist/repeat left nothing or only host metazoa, quarantine as DB_CONTAMINANT_OR_REPEAT
         if (had_blocked_hit or repeat_flagged) and (
@@ -1950,7 +2288,7 @@ def run_consensus(
             warnings.append("db_contaminant_or_host_repeat")
 
         chosen, evidence_basis, rec_warnings, rec_trace = _reconcile_modalities(
-            p_nt, p_nr, resolved_cdd=resolved_cdd, taxdump=taxdump
+            p_nt, p_nr, resolved_cdd=resolved_cdd, taxdump=taxdump, cfg=cfg
         )
         warnings.extend(rec_warnings)
         trace.extend(rec_trace)
@@ -1988,9 +2326,96 @@ def run_consensus(
             )
         )
 
+    def _eval_is_rrna(ev: _PendingContigEval) -> bool:
+        contig_rdna = rdna_by_contig.get(ev.cid, [])
+        has_viral_hallmark = any(d.is_viral_hallmark for d in ev.resolved_cdd)
+        top_nt_hits = (
+            ev.p_nt.h_near_hits if (ev.p_nt is not None and ev.p_nt.h_near_hits) else ev.c_nt_clean
+        )
+        weak_shadow_nr = (not ev.c_nr_clean) or (
+            ev.p_nr is not None
+            and ev.p_nr.n_distinct_orfs <= 1
+            and ev.p_nr.best_bitscore < 120.0
+            and ev.contig_len <= 2500
+        )
+        rrna_title_all = bool(ev.c_nt_clean) and all(
+            RRNA_TITLE_RE.search(h.stitle) for h in ev.c_nt_clean
+        )
+        rrna_top_dominant = (
+            bool(top_nt_hits)
+            and weak_shadow_nr
+            and not has_viral_hallmark
+            and sum(1 for h in top_nt_hits if RRNA_TITLE_RE.search(h.stitle))
+            >= (len(top_nt_hits) / 2.0)
+            and any(RRNA_TITLE_RE.search(h.stitle) for h in top_nt_hits)
+        )
+        return (
+            any(float(r["contig_cov_frac"]) >= cfg.rrna_marker_min_cov_frac for r in contig_rdna)
+            or (rrna_title_all and not has_viral_hallmark and weak_shadow_nr)
+            or rrna_top_dominant
+        )
+
+    def _eval_clinical_nr_only_capped(
+        ev: _PendingContigEval,
+        target_taxid: int | None,
+        target_kg: KingdomGroup,
+    ) -> bool:
+        p_nr = ev.p_nr
+        if p_nr is None or target_kg == KingdomGroup.VIRUSES:
+            return False
+        max_nr_aa_aln = max((h.aln_len for h in p_nr.h_near_hits), default=0)
+        contig_nr_cov = min(1.0, (3.0 * max_nr_aa_aln) / float(max(1, ev.contig_len)))
+        low_nr_quality = (
+            p_nr.best_bitscore < 100.0
+            or p_nr.best_qcov_nr < 0.40
+            or (ev.contig_len < 1500 and contig_nr_cov < 0.40)
+        )
+        if low_nr_quality:
+            return True
+        final_phylum = phylum_of(target_taxid, taxdump) if target_taxid is not None else None
+        for h in p_nr.all_valid_hits:
+            if h.S_nr < 0.65 * p_nr.best_bitscore:
+                continue
+            for raw_tid in h.parsed_taxids:
+                res_tid, _ = resolve_taxid(raw_tid, taxdump)
+                if res_tid is None:
+                    continue
+                h_kg = classify_kingdom_group(res_tid, taxdump)
+                if target_kg != KingdomGroup.BACTERIA and h_kg == KingdomGroup.BACTERIA:
+                    return True
+                if (
+                    target_kg == KingdomGroup.BACTERIA
+                    and final_phylum is not None
+                    and h_kg == KingdomGroup.BACTERIA
+                ):
+                    h_phy = phylum_of(res_tid, taxdump)
+                    if h_phy is not None and h_phy != final_phylum:
+                        return True
+        if ev.c_nt_clean:
+            for h in ev.c_nt_clean:
+                if h.S_nr < 50.0:
+                    continue
+                for raw_tid in h.parsed_taxids:
+                    res_tid, _ = resolve_taxid(raw_tid, taxdump)
+                    if res_tid is None:
+                        continue
+                    h_kg = classify_kingdom_group(res_tid, taxdump)
+                    if target_kg != KingdomGroup.BACTERIA and h_kg == KingdomGroup.BACTERIA:
+                        return True
+                    if (
+                        target_kg == KingdomGroup.BACTERIA
+                        and final_phylum is not None
+                        and h_kg == KingdomGroup.BACTERIA
+                    ):
+                        h_phy = phylum_of(res_tid, taxdump)
+                        if h_phy is not None and h_phy != final_phylum:
+                            return True
+        return False
+
     def _finalize_pending_eval(
         ev: _PendingContigEval,
         corroborated_taxa: set[int],
+        corroborated_euk_parasites: set[int],
     ) -> ContigDecisionRecord:
         cid = ev.cid
         chosen = ev.chosen
@@ -2059,25 +2484,8 @@ def run_consensus(
                     trace.append("CONSERVED_LOCUS_SPECIES_CAP")
 
         # 6. Conserved rRNA / ITS Marker Cap (FM-A1, T4-01, T3-08)
-        contig_rdna = rdna_by_contig.get(cid, [])
         has_viral_hallmark = any(d.is_viral_hallmark for d in ev.resolved_cdd)
-        top_nt_hits = p_nt.h_near_hits if (p_nt is not None and p_nt.h_near_hits) else ev.c_nt_clean
-        rrna_title_all = bool(ev.c_nt_clean) and all(
-            RRNA_TITLE_RE.search(h.stitle) for h in ev.c_nt_clean
-        )
-        rrna_top_dominant = (
-            bool(top_nt_hits)
-            and not ev.c_nr_clean
-            and not has_viral_hallmark
-            and sum(1 for h in top_nt_hits if RRNA_TITLE_RE.search(h.stitle))
-            >= (len(top_nt_hits) / 2.0)
-            and any(RRNA_TITLE_RE.search(h.stitle) for h in top_nt_hits)
-        )
-        is_rrna = (
-            any(float(r["contig_cov_frac"]) >= cfg.rrna_marker_min_cov_frac for r in contig_rdna)
-            or (rrna_title_all and not has_viral_hallmark and not ev.c_nr_clean)
-            or rrna_top_dominant
-        )
+        is_rrna = _eval_is_rrna(ev)
         if is_rrna:
             evidence_basis = EvidenceBasis.RRNA_MARKER_ONLY
             warnings.extend(["conserved_rrna_marker", "uncorroborated_marker_only"])
@@ -2099,8 +2507,33 @@ def run_consensus(
                     final_kg = classify_kingdom_group(capped_node, taxdump)
 
         # 7. Determine Baseline Confidence Tier
+        is_phage_contig = (
+            mode == RunMode.CLINICAL
+            and final_kg == KingdomGroup.VIRUSES
+            and is_clinical_bacteriophage(final_taxid, taxdump, name_or_title=chosen.top_title)
+        )
+        short_clinical_viral_rescue = (
+            mode == RunMode.CLINICAL
+            and cfg.clinical_short_viral_rescue_min_bp <= ev.contig_len < cfg.short_contig_clinical_bp
+            and final_kg == KingdomGroup.VIRUSES
+            and final_rank in {"species", "subspecies", "strain", "serotype"}
+            and evidence_basis == EvidenceBasis.CONTIG_MULTI_MODALITY
+            and p_nt is not None
+            and p_nt.best_pident >= cfg.clinical_nt_pident
+            and p_nr is not None
+            and p_nr.best_pident >= cfg.clinical_nr_pident
+            and chosen.support_fraction >= cfg.clinical_support_species
+            and not is_housekeeping
+            and not is_rrna
+            and not is_phage_contig
+            and has_viral_hallmark
+        )
+
         if final_taxid is None or is_housekeeping or is_rrna or "CONFLICT_CROSS_KINGDOM" in trace:
             conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+        elif short_clinical_viral_rescue:
+            conf_tier = ConfidenceTier.MODERATE_CONFIDENCE
+            trace.append("CLINICAL_SHORT_CONTIG_VIRAL_RESCUE")
         elif mode == RunMode.CLINICAL and ev.contig_len < cfg.short_contig_clinical_bp:
             conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
             trace.append("CLINICAL_SHORT_CONTIG_CAP")
@@ -2132,13 +2565,13 @@ def run_consensus(
             conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
 
         # 8. Wildlife Divergent Viral Hallmark Promotion (T1-F5-04)
-        # Guard root 10239 (Viruses) from nr-only promotion without viral CDD hallmarks
+        # Guard catch-all viral nodes {10239, 12429, 12333} from nr-only promotion without viral CDD hallmarks
         # so uncharacterized phage fragments hitting nr alone do not inflate viral alerts.
         strong_viral_nr = (
             p_nr is not None
             and p_nr.kingdom_group == KingdomGroup.VIRUSES
             and p_nr.best_bitscore >= cfg.chimera_min_bitscore
-            and (final_taxid != 10239 or has_viral_hallmark)
+            and (final_taxid not in _CATCHALL_VIRAL_TAXIDS or has_viral_hallmark)
         )
         higher_viral_ranks = {
             "realm",
@@ -2308,6 +2741,39 @@ def run_consensus(
             conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
             warnings.append("unverified_draft_contig_only")
 
+        # 14. Clinical contig_nt_only Parasite Corroboration Gate & contig_nr_only Quality/Competitor Gate
+        suppress_tier1_for_contig = False
+        if (
+            mode == RunMode.CLINICAL
+            and quarantine_status == QuarantineStatus.CLEAN
+            and final_kg == KingdomGroup.EUK_PARASITE
+            and evidence_basis == EvidenceBasis.CONTIG_NT_ONLY
+            and ev.contig_len < 2000
+            and n_orfs == 0
+            and not ev.resolved_cdd
+            and (
+                final_taxid is None
+                or canonical_species_taxid(final_taxid, taxdump) not in corroborated_euk_parasites
+            )
+        ):
+            conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+            warnings.append("uncorroborated_nt_only_parasite_locus")
+            trace.append("UNCORROBORATED_NT_ONLY_PARASITE_CAP")
+            suppress_tier1_for_contig = True
+
+        if (
+            mode == RunMode.CLINICAL
+            and quarantine_status == QuarantineStatus.CLEAN
+            and evidence_basis == EvidenceBasis.CONTIG_NR_ONLY
+            and p_nr is not None
+            and final_kg != KingdomGroup.VIRUSES
+            and _eval_clinical_nr_only_capped(ev, final_taxid, final_kg)
+        ):
+            conf_tier = ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+            warnings.append("nr_only_low_quality_or_competitor")
+            trace.append("CLINICAL_NR_ONLY_QUALITY_CAP")
+            suppress_tier1_for_contig = True
+
         nt_sum = (
             {
                 "best_bitscore": round(p_nt.best_bitscore, 2),
@@ -2337,10 +2803,28 @@ def run_consensus(
                 trace.append(del_tag)
 
         matched_wl = _watchlist_match(final_taxid)
-        if matched_wl is not None:
+        contig_is_tier1 = (
+            matched_wl is not None
+            and quarantine_status == QuarantineStatus.CLEAN
+            and not suppress_tier1_for_contig
+            and not is_phage_contig
+        )
+        if contig_is_tier1:
             wl_tag = f"TIER1_ALERT:{matched_wl}"
             if wl_tag not in trace:
                 trace.append(wl_tag)
+
+        if quarantine_status == QuarantineStatus.CLEAN and not is_phage_contig and not suppress_tier1_for_contig:
+            if mode == RunMode.CLINICAL:
+                contig_is_curated = (
+                    contig_is_tier1
+                    or (final_kg == KingdomGroup.VIRUSES and is_clinical_curated_virus(final_taxid, taxdump))
+                    or (final_kg == KingdomGroup.EUK_PARASITE and is_clinical_human_parasite(final_taxid, taxdump))
+                )
+            else:
+                contig_is_curated = contig_is_tier1
+        else:
+            contig_is_curated = False
 
         return ContigDecisionRecord(
             sample_id=sample_id,
@@ -2383,13 +2867,45 @@ def run_consensus(
             warnings=_dedup_list(warnings),
             mode=mode,
             specimen_class=specimen_class,
-            is_curated_pathogen=(matched_wl is not None),
-            is_tier1_alert=(matched_wl is not None),
+            is_curated_pathogen=contig_is_curated,
+            is_tier1_alert=contig_is_tier1,
         )
+
+    euk_parasite_contig_counts: dict[int, int] = defaultdict(int)
+    corroborated_euk_parasite_species: set[int] = set()
+    for ev in pending_evals:
+        ev_tid = ev.chosen.best_taxid
+        if (
+            ev_tid is None
+            or ev.chosen.kingdom_group != KingdomGroup.EUK_PARASITE
+            or ev.repeat_flagged
+            or "CONFLICT_CROSS_KINGDOM" in ev.trace
+            or _eval_is_rrna(ev)
+        ):
+            continue
+        if (
+            mode == RunMode.CLINICAL
+            and ev.evidence_basis == EvidenceBasis.CONTIG_NR_ONLY
+            and ev.p_nr is not None
+            and _eval_clinical_nr_only_capped(ev, ev_tid, ev.chosen.kingdom_group)
+        ):
+            continue
+        sp = canonical_species_taxid(ev_tid, taxdump)
+        euk_parasite_contig_counts[sp] += 1
+        if (
+            ev.evidence_basis in {EvidenceBasis.CONTIG_MULTI_MODALITY, EvidenceBasis.CONTIG_NR_ONLY}
+            or ev.contig_len >= 2000
+        ):
+            corroborated_euk_parasite_species.add(sp)
+    for sp, cnt in euk_parasite_contig_counts.items():
+        if cnt >= 2:
+            corroborated_euk_parasite_species.add(sp)
 
     for ev in pending_evals:
         if not ev.only_housekeeping_domains:
-            contig_records.append(_finalize_pending_eval(ev, set()))
+            contig_records.append(
+                _finalize_pending_eval(ev, set(), corroborated_euk_parasite_species)
+            )
 
     # Corroboration check: if sample has >= 1 non-rRNA, non-housekeeping contig confirming same species
     corroborated_species: set[int] = {
@@ -2405,7 +2921,9 @@ def run_consensus(
 
     for ev in pending_evals:
         if ev.only_housekeeping_domains:
-            contig_records.append(_finalize_pending_eval(ev, corroborated_species))
+            contig_records.append(
+                _finalize_pending_eval(ev, corroborated_species, corroborated_euk_parasite_species)
+            )
 
     contig_records.sort(
         key=lambda rec: (
@@ -2482,6 +3000,7 @@ def run_consensus(
         grouped_contigs[(rec.final_taxid, unresolved_key, rec.quarantine_status)].append(rec)
 
     taxon_calls_map: dict[tuple[int | None, str | None, QuarantineStatus], TaxonSummaryCall] = {}
+    taxon_best_pidents: dict[tuple[int | None, str | None, QuarantineStatus], tuple[float, float]] = {}
     for (tid, unres_key, q_status), recs in sorted(
         grouped_contigs.items(),
         key=lambda item: (item[0][0] or 0, item[0][1] or "", item[0][2].value),
@@ -2535,6 +3054,9 @@ def run_consensus(
         )
         all_warnings = _dedup_list([w for r in recs for w in r.warnings])
         all_trace = _dedup_list([t for r in recs for t in r.decision_trace])
+        max_contig_len_bp = max((r.contig_len_bp for r in recs), default=0)
+        if max_contig_len_bp >= cfg.short_contig_clinical_bp:
+            all_trace = [t for t in all_trace if t != "CLINICAL_SHORT_CONTIG_CAP"]
         if (
             rep.final_kingdom_group == KingdomGroup.VIRUSES
             and best_conf == ConfidenceTier.MODERATE_CONFIDENCE
@@ -2577,9 +3099,67 @@ def run_consensus(
             if "MULTI_LINEAGE_DIVERGENCE_CATCHALL" not in all_trace:
                 all_trace.append("MULTI_LINEAGE_DIVERGENCE_CATCHALL")
 
+        is_phage_taxon = (
+            mode == RunMode.CLINICAL
+            and rep.final_kingdom_group == KingdomGroup.VIRUSES
+            and is_clinical_bacteriophage(
+                tid,
+                taxdump,
+                name_or_title=best_ref_rec.top_reference_title or rep.final_name,
+            )
+        )
         matched_wl_taxon = _watchlist_match(tid)
-        if matched_wl_taxon is not None and f"TIER1_ALERT:{matched_wl_taxon}" not in all_trace:
+        taxon_is_tier1 = (
+            matched_wl_taxon is not None
+            and q_status == QuarantineStatus.CLEAN
+            and any(r.is_tier1_alert for r in recs)
+            and not is_phage_taxon
+        )
+        if taxon_is_tier1 and f"TIER1_ALERT:{matched_wl_taxon}" not in all_trace:
             all_trace.append(f"TIER1_ALERT:{matched_wl_taxon}")
+        elif not taxon_is_tier1:
+            all_trace = [t for t in all_trace if not t.startswith("TIER1_ALERT:")]
+
+        if q_status == QuarantineStatus.CLEAN and not is_phage_taxon:
+            if mode == RunMode.CLINICAL:
+                taxon_is_curated = (
+                    taxon_is_tier1
+                    or any(r.is_curated_pathogen for r in recs)
+                    or (
+                        rep.final_kingdom_group == KingdomGroup.VIRUSES
+                        and is_clinical_curated_virus(tid, taxdump)
+                    )
+                    or (
+                        rep.final_kingdom_group == KingdomGroup.EUK_PARASITE
+                        and is_clinical_human_parasite(tid, taxdump)
+                    )
+                )
+            else:
+                taxon_is_curated = taxon_is_tier1
+        else:
+            taxon_is_curated = False
+
+        taxon_clin_flag: str | None = None
+        if is_phage_taxon and q_status == QuarantineStatus.CLEAN and not taxon_is_tier1:
+            taxon_clin_flag = "BACTERIOPHAGE"
+            if "clinical_bacteriophage_suppressed" not in all_warnings:
+                all_warnings.append("clinical_bacteriophage_suppressed")
+        elif (
+            mode == RunMode.CLINICAL
+            and rep.final_kingdom_group == KingdomGroup.EUK_PARASITE
+            and not is_clinical_human_parasite(tid, taxdump)
+        ):
+            taxon_clin_flag = "NON_HUMAN_EUK_PARASITE"
+
+        max_nt_pid = max(
+            (float((r.nt_support_summary or {}).get("median_pident") or 0.0) for r in recs),
+            default=0.0,
+        )
+        max_nr_pid = max(
+            (float((r.nr_support_summary or {}).get("median_pident") or 0.0) for r in recs),
+            default=0.0,
+        )
+        taxon_best_pidents[(tid, unres_key, q_status)] = (max_nt_pid, max_nr_pid)
 
         taxon_calls_map[(tid, unres_key, q_status)] = TaxonSummaryCall(
             sample_id=sample_id,
@@ -2597,7 +3177,7 @@ def run_consensus(
             assembly_status="assembled",
             n_contigs=len(recs),
             total_assembled_bp=sum(r.contig_len_bp for r in recs),
-            max_contig_len_bp=max((r.contig_len_bp for r in recs), default=0),
+            max_contig_len_bp=max_contig_len_bp,
             total_reads_attributed=sum(r.mapped_reads for r in recs),
             rpm_total_reads=round(sum(r.rpm_total_reads for r in recs), 4),
             tpm_nonhost_sum=tpm_sum,
@@ -2608,12 +3188,13 @@ def run_consensus(
             top_reference_accession=best_ref_rec.top_reference_accession,
             top_reference_title=best_ref_rec.top_reference_title,
             amr_genes=amr_all,
+            clinical_context_flag=taxon_clin_flag,
             wildlife_novelty_flag=novelty,
             is_univec_vector_artifact=any(r.is_univec_vector_artifact for r in recs),
             is_spikein_artifact=any(r.is_spikein_artifact for r in recs),
             is_split_daughter=all(r.split_parent_contig_id is not None for r in recs),
-            is_tier1_alert=(matched_wl_taxon is not None),
-            is_curated_pathogen=(matched_wl_taxon is not None),
+            is_tier1_alert=taxon_is_tier1,
+            is_curated_pathogen=taxon_is_curated,
             mode=mode,
             specimen_class=specimen_class,
             eve_risk_flags=all_eve,
@@ -2633,6 +3214,12 @@ def run_consensus(
             verified = bool(row["verified_by_alignment"])
             raw_sampled = row.get("reads_sampled_for_verify")
             n_sampled_u = int(raw_sampled) if raw_sampled is not None else 0
+            raw_confirmed = row.get("reads_taxon_confirmed")
+            n_confirmed_u = int(raw_confirmed) if raw_confirmed is not None else None
+            raw_vfrac = row.get("verified_fraction")
+            vfrac_u = float(raw_vfrac) if raw_vfrac is not None else None
+            raw_best_pid = row.get("best_pident")
+            best_pident_u = float(raw_best_pid) if raw_best_pid is not None else None
             raw_rpm_val = float(row["rpm_total_reads"])
             if (
                 read_pairs < 0
@@ -2656,11 +3243,46 @@ def run_consensus(
             unres_key_u: str | None = (
                 None if res_tid is not None else f"{res_status.value.upper()}:{raw_tid}"
             )
+            u_kg = (
+                classify_kingdom_group(res_tid, taxdump)
+                if res_tid is not None
+                else KingdomGroup.UNCLASSIFIED
+            )
+            u_is_phage = (
+                mode == RunMode.CLINICAL
+                and u_kg == KingdomGroup.VIRUSES
+                and is_clinical_bacteriophage(res_tid, taxdump, name_or_title=sci_name)
+            )
             dispersed = (
                 (distinct_kmers / max(1, read_pairs)) >= cfg.unassembled_dispersion_ratio_min
                 and kmer_bins >= cfg.unassembled_dispersion_bins_min
             )
-            tier1_alert = (matched_wl_u is not None) and verified and dispersed
+            if specimen_class == SpecimenClass.STERILE:
+                tier1_alert = (matched_wl_u is not None) and verified and dispersed and (not u_is_phage)
+            else:
+                tier1_alert = (
+                    (matched_wl_u is not None)
+                    and verified
+                    and dispersed
+                    and (not u_is_phage)
+                    and (n_confirmed_u is None or n_confirmed_u >= cfg.unassembled_tier1_min_confirmed)
+                    and (vfrac_u is None or vfrac_u >= cfg.unassembled_tier1_min_verified_fraction)
+                    and kmer_bins >= cfg.unassembled_tier1_min_bins
+                )
+            if verified and dispersed and not u_is_phage:
+                if mode == RunMode.CLINICAL:
+                    u_is_curated = (
+                        tier1_alert
+                        or (u_kg == KingdomGroup.VIRUSES and is_clinical_curated_virus(res_tid, taxdump))
+                        or (
+                            u_kg == KingdomGroup.EUK_PARASITE
+                            and is_clinical_human_parasite(res_tid, taxdump)
+                        )
+                    )
+                else:
+                    u_is_curated = tier1_alert
+            else:
+                u_is_curated = False
             ver_reads = read_pairs if verified else 0
             attr_reads = read_pairs if verified else 0
             attr_rpm = round(rpm_val, 4) if verified else 0.0
@@ -2682,7 +3304,7 @@ def run_consensus(
                     existing.distinct_kmer_positions or 0, distinct_kmers
                 )
                 existing.is_tier1_alert = existing.is_tier1_alert or tier1_alert
-                existing.is_curated_pathogen = existing.is_curated_pathogen or tier1_alert
+                existing.is_curated_pathogen = existing.is_curated_pathogen or u_is_curated
                 if (
                     tier1_alert
                     and matched_wl_u is not None
@@ -2691,6 +3313,26 @@ def run_consensus(
                     existing.decision_trace.append(f"TIER1_ALERT:{matched_wl_u}")
                 if dispersed and "dispersed_genomic_reads" not in existing.warnings:
                     existing.warnings.append("dispersed_genomic_reads")
+                max_nt_pid, max_nr_pid = taxon_best_pidents.get(existing_clean_key, (0.0, 0.0))
+                if (
+                    mode == RunMode.CLINICAL
+                    and existing.kingdom_group == KingdomGroup.VIRUSES
+                    and existing.confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+                    and existing.evidence_basis == EvidenceBasis.CONTIG_MULTI_MODALITY
+                    and existing.max_contig_len_bp >= cfg.clinical_short_viral_rescue_min_bp
+                    and existing.unassembled_verified_reads
+                    >= cfg.clinical_short_viral_rescue_min_verified_reads
+                    and dispersed
+                    and (existing.is_curated_pathogen or existing.is_tier1_alert)
+                    and max_nt_pid >= cfg.clinical_nt_pident
+                    and max_nr_pid >= cfg.clinical_nr_pident
+                ):
+                    existing.confidence_tier = ConfidenceTier.MODERATE_CONFIDENCE
+                    existing.decision_trace = [
+                        t for t in existing.decision_trace if t != "CLINICAL_SHORT_CONTIG_CAP"
+                    ]
+                    if "CLINICAL_SHORT_VIRAL_MULTI_MODALITY_RESCUE" not in existing.decision_trace:
+                        existing.decision_trace.append("CLINICAL_SHORT_VIRAL_MULTI_MODALITY_RESCUE")
                 continue
 
             ev_basis = (
@@ -2744,6 +3386,27 @@ def run_consensus(
                 if dispersed:
                     u_warnings.append("dispersed_genomic_reads")
                 if (
+                    mode == RunMode.CLINICAL
+                    and specimen_class == SpecimenClass.NON_STERILE
+                    and verified
+                    and dispersed
+                    and u_kg == KingdomGroup.VIRUSES
+                    and not u_is_phage
+                    and u_is_curated
+                    and read_pairs >= cfg.clinical_viral_read_rescue_min_pairs
+                    and (n_confirmed_u is None or n_confirmed_u >= cfg.clinical_viral_read_rescue_min_pairs)
+                    and kmer_bins >= cfg.clinical_viral_read_rescue_min_bins
+                    and (
+                        vfrac_u is None
+                        or vfrac_u >= cfg.clinical_viral_read_rescue_min_verified_fraction
+                    )
+                    and best_pident_u is not None
+                    and best_pident_u >= cfg.clinical_viral_read_rescue_min_pident
+                ):
+                    u_conf = ConfidenceTier.MODERATE_CONFIDENCE
+                    clin_flag = "PATHOGEN_PRIORITY"
+                    u_trace.append("CLINICAL_CURATED_VIRAL_UNASSEMBLED_RESCUE")
+                if (
                     dispersed
                     and tier1_alert
                     and matched_wl_u is not None
@@ -2751,6 +3414,18 @@ def run_consensus(
                 ):
                     u_warnings.append("HIGH_CONSEQUENCE_TRACE_ALERT")
                     u_trace.append(f"TIER1_ALERT:{matched_wl_u}")
+
+            if u_is_phage and u_quarantine == QuarantineStatus.CLEAN and not tier1_alert:
+                clin_flag = "BACTERIOPHAGE"
+                if "clinical_bacteriophage_suppressed" not in u_warnings:
+                    u_warnings.append("clinical_bacteriophage_suppressed")
+            elif (
+                mode == RunMode.CLINICAL
+                and u_kg == KingdomGroup.EUK_PARASITE
+                and not is_clinical_human_parasite(res_tid, taxdump)
+                and clin_flag is None
+            ):
+                clin_flag = "NON_HUMAN_EUK_PARASITE"
 
             target_key = (res_tid, unres_key_u, u_quarantine)
             if target_key in taxon_calls_map:
@@ -2762,7 +3437,7 @@ def run_consensus(
                     existing.distinct_kmer_positions or 0, distinct_kmers
                 )
                 existing.is_tier1_alert = existing.is_tier1_alert or tier1_alert
-                existing.is_curated_pathogen = existing.is_curated_pathogen or tier1_alert
+                existing.is_curated_pathogen = existing.is_curated_pathogen or u_is_curated
                 if ev_basis == EvidenceBasis.READ_ONLY_VERIFIED:
                     existing.evidence_basis = EvidenceBasis.READ_ONLY_VERIFIED
                 if (
@@ -2795,11 +3470,7 @@ def run_consensus(
                 taxid_resolution_status=res_status,
                 scientific_name=sci_name,
                 rank=rank_of(res_tid, taxdump) if res_tid is not None else "none",
-                kingdom_group=(
-                    classify_kingdom_group(res_tid, taxdump)
-                    if res_tid is not None
-                    else KingdomGroup.UNCLASSIFIED
-                ),
+                kingdom_group=u_kg,
                 ictv_binomial=taxdump.ictv_binomials.get(res_tid) if res_tid is not None else None,
                 subgenus=subgenus_of(res_tid, taxdump) if res_tid is not None else None,
                 confidence_tier=u_conf,
@@ -2812,7 +3483,7 @@ def run_consensus(
                 rpm_total_reads=attr_rpm,
                 clinical_context_flag=clin_flag,
                 is_tier1_alert=tier1_alert,
-                is_curated_pathogen=tier1_alert,
+                is_curated_pathogen=u_is_curated,
                 mode=mode,
                 specimen_class=specimen_class,
                 decision_trace=u_trace,

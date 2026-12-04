@@ -135,6 +135,38 @@ EMPTY_STATUS_ALIASES: set[str] = {
     "COMPLETED_NO_CONTIGS",
 }
 
+CLINICAL_HUMAN_PARASITE_DIRECT_TAXIDS: frozenset[int] = frozenset(
+    {
+        5820, 5833, 5855, 5858, 36330, 5850,
+        5810, 5811,
+        5806, 5807, 237895,
+        5864, 5868,
+        5884, 5815, 5889,
+        5658, 5661,
+        5691, 5693,
+        5740, 5741,
+        5721, 5722, 61795, 67031,
+        10910, 12968,
+        5758, 5759,
+        5763,
+        5754, 66527, 689763,
+        6035, 6032, 6040, 103448, 59008,
+        6181, 6182, 6183, 6185,
+        79923, 6197, 6191, 34505,
+        6202, 6204, 6206, 6209, 6210, 6211, 85432, 6214, 2058756, 6217,
+        6247, 6248, 6251, 6252,
+        51021, 29170, 51028, 51030, 51031,
+        6278, 6279, 6292, 6293, 7209, 7210, 6281, 6282,
+        6283, 36086, 36087, 6333, 6334, 6264, 6313, 6268, 6296, 6322, 6272,
+    }
+)
+
+_CLINICAL_PHAGE_NAME_RE = re.compile(
+    r"\b(?:bacterio)?phages?\b|caudoviricetes|inoviridae|microviridae|tectiviridae|"
+    r"corticoviridae|plasmaviridae|cystoviridae|oshimavirus|bacterial\s+viruses",
+    re.IGNORECASE,
+)
+
 CALL_TIER_ALIASES: dict[str, str] = {
     "QUARANTINED_KITOME": "QUARANTINED_KITOME_NTC",
     "CHIMERIC_REVIEW": "QUARANTINED_CHIMERA",
@@ -298,6 +330,20 @@ def compute_call_tier(
         return "LOW_CONFIDENCE_READ_CANDIDATE"
 
     effective_mode = mode if mode is not None else RunMode.CLINICAL
+    if effective_mode == RunMode.CLINICAL and kingdom_group == KingdomGroup.EUK_PARASITE:
+        is_human_parasite = (
+            is_curated_pathogen
+            or is_tier1_alert
+            or (taxid in CLINICAL_HUMAN_PARASITE_DIRECT_TAXIDS)
+        ) and clinical_context_flag != "NON_HUMAN_EUK_PARASITE"
+        if not is_human_parasite:
+            if confidence_tier in {
+                ConfidenceTier.HIGH_CONFIDENCE,
+                ConfidenceTier.MODERATE_CONFIDENCE,
+            }:
+                return "DETECTED_ORGANISM"
+            return "LOW_CONFIDENCE_CANDIDATE"
+
     is_wildlife_or_non_sterile = (
         effective_mode == RunMode.WILDLIFE or specimen_class == SpecimenClass.NON_STERILE
     )
@@ -508,7 +554,7 @@ _EXPLICIT_VIRAL_DOMAIN_CONTEXT_RE = re.compile(
 _VIRAL_HALLMARK_TOKEN_RE = re.compile(
     r"(?:"
     r"pfam00680|pf00680|cd01699|pfam00665|pf00665|pfam00336|pf00336|"
-    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705|"
+    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705|pfam06436|pf06436|pneumovirus_m2|"
     r"cd22649|cd21688|cd21732|"
     r"ps-ssrnav|corona_nucleoca|corona_s2|dicistroviridae_rdrp|rhv_like|flavi_e|"
     r"(?<![a-z0-9])rdrp(?![a-z0-9])|rna_dep_rnapol|rna_dep_rnap|"
@@ -827,6 +873,29 @@ class TaxonSummaryCall(BaseModel):
             KingdomGroup.OTHER_EUK,
             KingdomGroup.UNCLASSIFIED,
         }:
+            return False
+        effective_mode = self.mode if self.mode is not None else RunMode.CLINICAL
+        if (
+            effective_mode == RunMode.CLINICAL
+            and not self.is_tier1_alert
+            and not self.is_curated_pathogen
+            and (
+                self.clinical_context_flag in {"BACTERIOPHAGE", "BACTERIOPHAGE_BACKGROUND"}
+                or "clinical_bacteriophage_suppressed" in self.warnings
+                or (
+                    self.kingdom_group == KingdomGroup.VIRUSES
+                    and any(
+                        _CLINICAL_PHAGE_NAME_RE.search(txt)
+                        for txt in (
+                            self.scientific_name,
+                            self.ictv_binomial or "",
+                            self.top_reference_title or "",
+                        )
+                        if txt
+                    )
+                )
+            )
+        ):
             return False
         return self.call_tier in {
             "CONFIRMED_PATHOGEN",

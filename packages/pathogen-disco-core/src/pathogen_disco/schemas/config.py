@@ -213,6 +213,11 @@ class RunConfig(BaseModel):
     hop_ani_min: float = 99.8
     hop_donor_min_reads: int = 1000
     hop_donor_min_rpm: float = 100.0
+    ntc_asm_rescue_min_bp: int = 5000
+    ntc_asm_rescue_min_contigs: int = 3
+    ntc_asm_rescue_min_reads: int = 1000
+    ntc_asm_rescue_ratio: float = 20.0
+    ntc_asm_rescue_floor_bp: int = 250
 
     # Unassembled (Trade-Offs 5 & 6)
     unassembled_probable_min_pairs: int = 5
@@ -221,6 +226,15 @@ class RunConfig(BaseModel):
     unassembled_dispersion_bins_min: int = 2
     unassembled_kraken2_conf_clinical: float = 0.15
     unassembled_kraken2_conf_wildlife: float = 0.10
+    unassembled_tier1_min_confirmed: int = 3
+    unassembled_tier1_min_verified_fraction: float = 0.50
+    unassembled_tier1_min_bins: int = 3
+    clinical_short_viral_rescue_min_bp: int = 200
+    clinical_short_viral_rescue_min_verified_reads: int = 5
+    clinical_viral_read_rescue_min_pairs: int = 20
+    clinical_viral_read_rescue_min_bins: int = 15
+    clinical_viral_read_rescue_min_verified_fraction: float = 0.80
+    clinical_viral_read_rescue_min_pident: float = 97.0
 
     # Wildlife Bleed & COI
     wildlife_host_bleed_rel_bitscore: float = 0.85
