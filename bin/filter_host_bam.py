@@ -230,6 +230,7 @@ def main() -> None:
     gc_bases: dict[str, int] = {}
     acgt_bases: dict[str, int] = {}
     intervals_by_ref: dict[str, list[tuple[int, int]]] = {}
+    compact_thresholds: dict[str, int] = {}
 
     try:
         for line in in_proc.stdout:
@@ -313,8 +314,12 @@ def main() -> None:
                                     ref_ivs.append((s_c, e_c))
                             elif e > s:
                                 ref_ivs.append((s, e))
-                        if len(ref_ivs) >= _COMPACT_THRESHOLD:
-                            intervals_by_ref[rname] = _merge_intervals(ref_ivs)
+                        if len(ref_ivs) >= compact_thresholds.get(rname, _COMPACT_THRESHOLD):
+                            merged = _merge_intervals(ref_ivs)
+                            intervals_by_ref[rname] = merged
+                            compact_thresholds[rname] = len(merged) + max(
+                                _COMPACT_THRESHOLD, len(merged)
+                            )
             else:
                 nonhost_proc.stdin.write(line)
     finally:
