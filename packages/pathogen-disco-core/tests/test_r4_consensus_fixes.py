@@ -1935,6 +1935,8 @@ def test_p2_17b_manifest_phenuiviridae_narrowing_and_nf_wrappers() -> None:
     rdna_nf = (REPO_ROOT / "modules" / "local" / "rdna_tag.nf").read_text(encoding="utf-8")
     assert "--reject" not in rdna_nf
     assert "2>/dev/null || true" not in rdna_nf
+    assert 'ordered = ("bac", "arc", "fun", "euk", "mito")' in rdna_nf
+    assert "product=([^;]+)" in rdna_nf
 
     unasm_nf = (REPO_ROOT / "modules" / "local" / "unassembled_verify.nf").read_text(
         encoding="utf-8"
@@ -2864,3 +2866,87 @@ for i in range(3):
     )
     logged = dmnd_args_log.read_text(encoding="utf-8")
     assert "--max-target-seqs 100" in logged
+
+
+def test_r4_rdna_tags_fun_arc_and_euk_subunits_accepted_by_core(tmp_path: Path) -> None:
+    """barrnap 1.10.5 fun/arc marker types (18S_rRNA, 28S_rRNA, 5.8S_rRNA, fun_rRNA, arc_rRNA) load via read_rdna_tags and flag is_rrna_or_its_locus in consensus."""
+    from pathogen_disco.schemas import read_rdna_tags
+
+    td = _write_r4_taxdump(tmp_path / "td")
+    rdna_path = tmp_path / "fun_arc.rdna_tags.tsv"
+    rdna_path.write_text(
+        "\n".join(
+            [
+                "contig_id\tmarker_type\taligned_bp\tcontig_cov_frac\tpident",
+                "c_fun_18s\t18S_rRNA\t550\t0.9167\t95.0",
+                "c_fun_28s\t28S_rRNA\t420\t0.7000\t95.0",
+                "c_fun_58s\t5.8S_rRNA\t155\t0.5167\t95.0",
+                "c_fun_fb\tfun_rRNA\t300\t0.6000\t95.0",
+                "c_arc_fb\tarc_rRNA\t350\t0.7000\t95.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    df = read_rdna_tags(rdna_path)
+    assert df.height == 5
+    assert set(df["marker_type"].to_list()) == {
+        "18S_rRNA",
+        "28S_rRNA",
+        "5.8S_rRNA",
+        "fun_rRNA",
+        "arc_rRNA",
+    }
+
+    blast_path = write_blastn_tsv(
+        tmp_path / "blast_fun.tsv",
+        [
+            [
+                "c_fun_18s",
+                600,
+                "NAEG_UNANN.1",
+                "Naegleria fowleri genomic scaffold",
+                99.5,
+                600,
+                1,
+                600,
+                1,
+                600,
+                0.0,
+                1100.0,
+                "5763",
+                "Eukaryota",
+            ],
+            [
+                "c_fun_58s",
+                300,
+                "CRYPTO_UNANN.1",
+                "Cryptococcus neoformans scaffold",
+                99.0,
+                300,
+                1,
+                300,
+                1,
+                300,
+                0.0,
+                550.0,
+                "5207",
+                "Eukaryota",
+            ],
+        ],
+    )
+    recs, _calls, _ = run_consensus(
+        sample_id="S_FUN_ARC_RRNA",
+        mode=RunMode.CLINICAL,
+        input_type=InputType.RNA,
+        specimen_class=SpecimenClass.NON_STERILE,
+        taxdump_dir=td,
+        blast_paths=[blast_path],
+        rdna_tags_path=rdna_path,
+    )
+    by_cid = {r.contig_id: r for r in recs}
+    assert by_cid["c_fun_18s"].evidence_basis == EvidenceBasis.RRNA_MARKER_ONLY
+    assert by_cid["c_fun_18s"].is_rrna_or_its_locus is True
+    assert by_cid["c_fun_18s"].is_tier1_alert is False
+    assert by_cid["c_fun_58s"].evidence_basis == EvidenceBasis.RRNA_MARKER_ONLY
+    assert by_cid["c_fun_58s"].is_rrna_or_its_locus is True

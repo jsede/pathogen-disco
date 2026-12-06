@@ -25,11 +25,31 @@ process RDNA_TAG {
 
     if [ -s "${contigs_fa}" ] && grep -q '^>' "${contigs_fa}"; then
         : > barrnap.gff
-        KINGDOMS="bac euk"
         BARRNAP_HELP="\$(barrnap --help 2>&1 || true)"
-        if printf '%s\\n' "\${BARRNAP_HELP}" | grep -qw "mito"; then
-            KINGDOMS="\${KINGDOMS} mito"
-        fi
+        KINGDOMS="\$(python3 -c '
+import re, sys
+
+help_txt = sys.argv[1]
+ordered = ("bac", "arc", "fun", "euk", "mito")
+found = set()
+for line in help_txt.splitlines():
+    if "--kingdom" not in line:
+        continue
+    tail = line.split("--kingdom", 1)[1]
+    tail = re.sub(r"\\([^)]*\\)|\\[[^\\]]*\\]", " ", tail)
+    for tok in re.findall(r"[A-Za-z0-9_]+", tail):
+        if tok in ordered:
+            found.add(tok)
+if not found:
+    for line in help_txt.splitlines():
+        if re.search(r"\\bkingdom\\s*:", line, re.IGNORECASE):
+            tail = re.sub(r"\\([^)]*\\)|\\[[^\\]]*\\]", " ", line)
+            for tok in re.findall(r"[A-Za-z0-9_]+", tail):
+                if tok in ordered:
+                    found.add(tok)
+selected = [k for k in ordered if k in found]
+print(" ".join(selected) if selected else "bac")
+' "\${BARRNAP_HELP}")"
         for kdom in \${KINGDOMS}; do
             barrnap --kingdom "\${kdom}" --threads ${task.cpus} --outseq /dev/null "${contigs_fa}" > "barrnap.\${kdom}.gff"
             if [ -s "barrnap.\${kdom}.gff" ]; then
@@ -74,8 +94,23 @@ for raw in Path("barrnap.gff").read_text(encoding="utf-8", errors="ignore").spli
         continue
     attrs = cols[8]
     kdom = cols[9] if len(cols) > 9 else "bac"
-    m_name = re.search(r"Name=([^;]+)", attrs)
-    marker = m_name.group(1).strip() if m_name else f"{kdom}_rRNA"
+    m_name = re.search(r"(?:^|;)Name=([^;]+)", attrs)
+    marker = m_name.group(1).strip() if m_name else ""
+    if marker in ("", ".", "rRNA"):
+        marker = ""
+    if not marker:
+        m_prod = re.search(r"(?:^|;)product=([^;]+)", attrs)
+        if m_prod:
+            prod_val = m_prod.group(1).strip()
+            m_sub = re.search(r"\\b(5\\.8S|5_8S|5S|12S|16S|18S|23S|28S)\\b", prod_val, re.IGNORECASE)
+            if m_sub:
+                sub = m_sub.group(1).upper().replace("5_8S", "5.8S")
+                marker = f"{sub}_rRNA"
+            else:
+                clean_prod = re.sub(r"\\s*\\([^)]*\\)\\s*", " ", prod_val).strip()
+                marker = re.sub(r"\\s+", "_", clean_prod)
+    if not marker:
+        marker = f"{kdom}_rRNA"
     key = (cid, start, end, marker)
     if key in seen:
         continue

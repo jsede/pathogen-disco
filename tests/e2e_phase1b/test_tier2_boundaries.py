@@ -1360,3 +1360,186 @@ def test_t2_fa6_05_no_stale_placeholders_in_configs_or_manifests() -> None:
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"<[A-Z_]{3,}>", text), f"Unresolved placeholder token in {path}"
         assert not re.search(r"\b(?:TODO|FIXME)\b", text), f"Stale TODO/FIXME token in {path}"
+
+
+def test_t2_fa1_06_rdna_tag_dynamic_kingdoms_gff_parser_and_loud_fail(tmp_path: Path) -> None:
+    """T2-FA1-06: RDNA_TAG dynamically parses barrnap 1.10.5 (bac/arc/fun) & 0.9 (bac/arc/euk/mito) kingdoms, maps Name=/product=/kdom_rRNA, and fails loudly on errors."""
+    import shutil
+
+    _core_src_on_sys_path()
+    from pathogen_disco.schemas import read_rdna_tags
+
+    rdna_mod = (REPO_ROOT / "modules" / "local" / "rdna_tag.nf").resolve()
+    contigs_fa = tmp_path / "sample.contigs.fa"
+    contigs_fa.write_text(
+        "\n".join(
+            [
+                ">c_bac_16s",
+                "A" * 1000,
+                ">c_arc_23s",
+                "C" * 1000,
+                ">c_arc_bare",
+                "G" * 500,
+                ">c_fun_18s",
+                "T" * 800,
+                ">c_fun_28s_prod",
+                "A" * 600,
+                ">c_fun_58s_prod",
+                "C" * 300,
+                ">c_fun_bare",
+                "G" * 400,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _run_rdna_case(case_name: str, barrnap_script: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        mock_bin = case_dir / "mock_bin"
+        mock_bin.mkdir()
+        kdom_log = case_dir / "kingdoms.log"
+        bn = mock_bin / "barrnap"
+        bn.write_text(barrnap_script.replace("__KDOM_LOG__", str(kdom_log)), encoding="utf-8")
+        bn.chmod(0o755)
+        if shutil.which("gawk") is None:
+            gawk_shim = mock_bin / "gawk"
+            gawk_shim.write_text("#!/usr/bin/env bash\nexec awk \"$@\"\n", encoding="utf-8")
+            gawk_shim.chmod(0o755)
+
+        out_dir = case_dir / "out"
+        probe_nf = case_dir / "probe_rdna.nf"
+        probe_nf.write_text(
+            (
+                "nextflow.enable.dsl = 2\n"
+                f"include {{ RDNA_TAG }} from '{rdna_mod}'\n"
+                "workflow {\n"
+                f"    ch_in = Channel.of([[id: 'S1'], file('{contigs_fa}')])\n"
+                "    RDNA_TAG(ch_in, 'sha_test', [:])\n"
+                "}\n"
+            ),
+            encoding="utf-8",
+        )
+        local_cfg = case_dir / "local.config"
+        local_cfg.write_text(
+            (
+                f"params.outdir = '{out_dir}'\n"
+                "params.publish_mode = 'standard'\n"
+                "process.executor = 'local'\n"
+                "process.cpus = 1\n"
+                "process.memory = 1.GB\n"
+                "process.time = 5.m\n"
+                "process.errorStrategy = 'terminate'\n"
+                "docker.enabled = false\n"
+                "singularity.enabled = false\n"
+            ),
+            encoding="utf-8",
+        )
+        env = _base_env()
+        env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+        proc = subprocess.run(
+            [
+                "nextflow",
+                "-log",
+                str(case_dir / "nf.log"),
+                "-c",
+                str(local_cfg),
+                "run",
+                str(probe_nf),
+                "-w",
+                str(case_dir / "work"),
+            ],
+            cwd=str(case_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        return proc, kdom_log, out_dir / "evidence" / "S1.rdna_tags.tsv"
+
+    # Case A: barrnap 1.10.5 (`--kingdom STR   Kingdom: bac arc fun [bac]`), rejecting `euk`
+    barrnap_1105 = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: barrnap [options] <fasta>")
+    print("  --kingdom STR   Kingdom: bac arc fun [bac]")
+    sys.exit(0)
+if "--reject" in args:
+    sys.stderr.write("Unknown option: reject\\n")
+    sys.exit(2)
+kdom = args[args.index("--kingdom") + 1]
+with Path("__KDOM_LOG__").open("a", encoding="utf-8") as fh:
+    fh.write(kdom + "\\n")
+if kdom not in ("bac", "arc", "fun"):
+    sys.stderr.write(f"Invalid --kingdom '{kdom}'. Choose from: bac arc fun\\n")
+    sys.exit(1)
+print("##gff-version 3")
+if kdom == "bac":
+    print("c_bac_16s\\tbarrnap:1.10.5\\trRNA\\t1\\t800\\t1e-50\\t+\\t.\\tName=16S_rRNA;product=16S ribosomal RNA")
+elif kdom == "arc":
+    print("c_arc_23s\\tbarrnap:1.10.5\\trRNA\\t1\\t900\\t1e-60\\t+\\t.\\tName=23S_rRNA;product=23S ribosomal RNA")
+    print("c_arc_bare\\tbarrnap:1.10.5\\trRNA\\t1\\t250\\t1e-20\\t+\\t.\\tID=arc_hit_1")
+elif kdom == "fun":
+    print("c_fun_18s\\tbarrnap:1.10.5\\trRNA\\t1\\t720\\t1e-70\\t+\\t.\\tName=18S_rRNA;product=18S ribosomal RNA")
+    print("c_fun_28s_prod\\tbarrnap:1.10.5\\trRNA\\t1\\t480\\t1e-45\\t+\\t.\\tID=f1;product=28S ribosomal RNA (partial)")
+    print("c_fun_58s_prod\\tbarrnap:1.10.5\\trRNA\\t1\\t155\\t1e-18\\t+\\t.\\tName=rRNA;product=5.8S ribosomal RNA")
+    print("c_fun_bare\\tbarrnap:1.10.5\\trRNA\\t1\\t200\\t1e-15\\t+\\t.\\tID=fun_hit_1")
+"""
+    proc_a, klog_a, tsv_a = _run_rdna_case("barrnap_1105", barrnap_1105)
+    assert proc_a.returncode == 0, f"barrnap 1.10.5 RDNA_TAG failed:\n{proc_a.stdout}\n{proc_a.stderr}"
+    assert klog_a.read_text(encoding="utf-8").splitlines() == ["bac", "arc", "fun"]
+    df_a = read_rdna_tags(tsv_a)
+    by_cid = {str(r["contig_id"]): r for r in df_a.iter_rows(named=True)}
+    assert by_cid["c_bac_16s"]["marker_type"] == "16S_rRNA"
+    assert by_cid["c_arc_23s"]["marker_type"] == "23S_rRNA"
+    assert by_cid["c_arc_bare"]["marker_type"] == "arc_rRNA"
+    assert by_cid["c_fun_18s"]["marker_type"] == "18S_rRNA"
+    assert by_cid["c_fun_18s"]["contig_cov_frac"] == pytest.approx(0.90, abs=1e-4)
+    assert by_cid["c_fun_28s_prod"]["marker_type"] == "28S_rRNA"
+    assert by_cid["c_fun_58s_prod"]["marker_type"] == "5.8S_rRNA"
+    assert by_cid["c_fun_bare"]["marker_type"] == "fun_rRNA"
+
+    # Case B: classic barrnap 0.9 (`--kingdom [X]  Kingdom: arc bac euk mito (default 'bac')`), rejecting `fun`
+    barrnap_09 = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("  --kingdom [X]  Kingdom: arc bac euk mito (default 'bac')")
+    sys.exit(0)
+kdom = args[args.index("--kingdom") + 1]
+with Path("__KDOM_LOG__").open("a", encoding="utf-8") as fh:
+    fh.write(kdom + "\\n")
+if kdom not in ("bac", "arc", "euk", "mito"):
+    sys.stderr.write(f"Invalid --kingdom '{kdom}'\\n")
+    sys.exit(1)
+print("##gff-version 3")
+if kdom == "euk":
+    print("c_fun_18s\\tbarrnap:0.9\\trRNA\\t1\\t720\\t1e-70\\t+\\t.\\tName=18S_rRNA;product=18S ribosomal RNA")
+"""
+    proc_b, klog_b, tsv_b = _run_rdna_case("barrnap_09", barrnap_09)
+    assert proc_b.returncode == 0, f"barrnap 0.9 RDNA_TAG failed:\n{proc_b.stdout}\n{proc_b.stderr}"
+    assert klog_b.read_text(encoding="utf-8").splitlines() == ["bac", "arc", "euk", "mito"]
+    df_b = read_rdna_tags(tsv_b)
+    assert df_b.height == 1
+    assert df_b["marker_type"].to_list() == ["18S_rRNA"]
+
+    # Case C: non-zero barrnap failure propagates loudly (no silent header-only TSV)
+    barrnap_fail = """#!/usr/bin/env python3
+import sys
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("  --kingdom STR   Kingdom: bac arc fun [bac]")
+    sys.exit(0)
+sys.stderr.write("ERROR: simulated barrnap crash\\n")
+sys.exit(2)
+"""
+    proc_c, _klog_c, _tsv_c = _run_rdna_case("barrnap_fail", barrnap_fail)
+    assert proc_c.returncode != 0, "Broken barrnap invocation must fail loudly instead of emitting header-only TSV"
