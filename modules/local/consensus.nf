@@ -69,7 +69,7 @@ process GATHER_CONSENSUS {
     def taxdump_dir = manifest_map?.taxonomy?.ncbi_taxdump?.path ?: ''
     def taxdump_policy = manifest_map?.taxonomy?.ncbi_taxdump?.stage_to_jobfs_policy ?: 'always'
     def ictv_vmr = manifest_map?.taxonomy?.ictv_vmr?.path ?: (manifest_map?.databases?.ictv_vmr?.path ?: '')
-    def blocklist = manifest_map?.databases?.contaminant_blocklist?.path ?: ''
+    def blocklist = manifest_map?.databases?.contaminant_blocklist?.path ?: "${projectDir}/conf/contaminant_blocklist.tsv"
     def cdd_dir = manifest_map?.databases?.cdd_rpsblast?.path ?: ''
     def cdd_id_tbl = manifest_map?.databases?.cdd_rpsblast?.cdd_id_table ?: ''
     def wl_entries = (manifest_map?.tier1_watchlist?.entries instanceof List) ? manifest_map.tier1_watchlist.entries : []
@@ -205,7 +205,7 @@ Path("consensus_args.txt").write_text(" ".join(shlex.quote(a) for a in args) + "
     stub:
     def taxdump_dir = manifest_map?.taxonomy?.ncbi_taxdump?.path ?: ''
     def ictv_vmr = manifest_map?.taxonomy?.ictv_vmr?.path ?: (manifest_map?.databases?.ictv_vmr?.path ?: '')
-    def blocklist = manifest_map?.databases?.contaminant_blocklist?.path ?: ''
+    def blocklist = manifest_map?.databases?.contaminant_blocklist?.path ?: "${projectDir}/conf/contaminant_blocklist.tsv"
     def cdd_dir = manifest_map?.databases?.cdd_rpsblast?.path ?: ''
     def cdd_id_tbl = manifest_map?.databases?.cdd_rpsblast?.cdd_id_table ?: ''
     def wl_entries = (manifest_map?.tier1_watchlist?.entries instanceof List) ? manifest_map.tier1_watchlist.entries : []

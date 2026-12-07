@@ -39,6 +39,14 @@ _VIRAL_REALM_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_SYNTHETIC_OR_ARTIFICIAL_TAXIDS: frozenset[int] = frozenset(
+    {
+        28384,  # other sequences
+        32630,  # synthetic construct
+        81077,  # artificial sequences
+    }
+)
+
 _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
     {
         # Viral high-consequence families/genera/species (canonical manifest watchlist + legacy TaxIDs)
@@ -50,6 +58,8 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         11266,  # Filoviridae
         11286,  # Lyssavirus
         11308,  # Orthomyxoviridae
+        11584,  # Phlebovirus
+        11589,  # Uukuvirus
         11617,  # Arenaviridae
         121791,  # Nipah virus (legacy)
         178830,  # Bornaviridae
@@ -61,8 +71,8 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         1980413,  # Hantaviridae
         1980415,  # Nairoviridae
         1980416,  # Peribunyaviridae
-        1980418,  # Phenuiviridae
         2697049,  # SARS-CoV-2
+        2733256,  # Bandavirus
         3044782,  # Orthoflavivirus
         3052223,  # Henipavirus hendraense
         3052225,  # Henipavirus nipahense
@@ -72,7 +82,6 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         235,
         236,
         263,
-        446,
         487,
         632,
         666,
@@ -82,7 +91,6 @@ _DEFAULT_TIER1_WATCHLIST_TAXIDS: frozenset[int] = frozenset(
         1392,
         1491,
         1639,
-        1769,
         1773,
         5207,
         5501,
@@ -277,6 +285,28 @@ def _is_watchlist_tier1(
     return any(anc in watchlist for anc in ancs)
 
 
+def _is_viral_taxid(taxid: int, taxdump: _MiniTaxDump) -> bool:
+    """Return True when taxid belongs to Viruses/viral realms."""
+    res_tid = taxdump.resolve(taxid)
+    ancs = taxdump.ancestors(res_tid)
+    if not ancs:
+        ancs = (res_tid,)
+    for anc in ancs:
+        anc_name = taxdump.names.get(anc, "").strip().lower()
+        if anc in _VIRAL_REALM_OR_ROOT_TAXIDS or anc_name in _VIRAL_REALM_NAMES:
+            return True
+    return False
+
+
+def _is_synthetic_or_artificial_taxid(taxid: int, taxdump: _MiniTaxDump) -> bool:
+    """Return True when taxid is synthetic/artificial (32630, 81077, 28384) or a descendant."""
+    res_tid = taxdump.resolve(taxid)
+    if taxid in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS or res_tid in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS:
+        return True
+    ancs = taxdump.ancestors(res_tid)
+    return any(anc in _SYNTHETIC_OR_ARTIFICIAL_TAXIDS for anc in ancs)
+
+
 def _is_stage2_eligible(
     taxid: int,
     taxdump: _MiniTaxDump,
@@ -435,6 +465,119 @@ def _confirm_hit_taxid(
     return confirming[0] if confirming else None
 
 
+def _has_competing_cellular_taxon(
+    hit_staxids: list[int],
+    cand_tid: int,
+    taxdump: _MiniTaxDump,
+) -> bool:
+    """Return True when hit_staxids includes a species-distinct cellular taxon."""
+    res_cand = taxdump.resolve(cand_tid)
+    cand_species = taxdump.species_of(res_cand) if taxdump.is_loaded else None
+    for raw_h in hit_staxids:
+        res_h = taxdump.resolve(raw_h)
+        if res_h == res_cand or raw_h == cand_tid:
+            continue
+        if _is_synthetic_or_artificial_taxid(res_h, taxdump):
+            continue
+        if taxdump.is_loaded:
+            if taxdump.is_descendant(res_h, res_cand):
+                continue
+            hit_species = taxdump.species_of(res_h)
+            if cand_species is not None and hit_species is not None and hit_species == cand_species:
+                continue
+        if not _is_viral_taxid(res_h, taxdump):
+            return True
+    return False
+
+
+def _select_confirmed_query_hits(
+    hits: list[tuple[str, list[int], float, float, float, str]],
+    read_to_cand: dict[str, int],
+    base_id_to_cand: dict[str, int],
+    taxdump: _MiniTaxDump,
+    top_band_frac: float,
+    competitor_tie_frac: float,
+) -> tuple[
+    dict[int, set[str]],
+    dict[int, set[str]],
+    dict[int, tuple[tuple[float, float, float], int, float, str]],
+]:
+    """Evaluate hits per read with top-band species confirmation and tie rejection."""
+    reads_aligned: dict[int, set[str]] = defaultdict(set)
+    reads_confirmed: dict[int, set[str]] = defaultdict(set)
+    best_hit: dict[int, tuple[tuple[float, float, float], int, float, str]] = {}
+    grouped: dict[tuple[int, str], list[tuple[list[int], float, float, float, str]]] = defaultdict(
+        list
+    )
+
+    for qseqid, staxid_list, pident, evalue, bitscore, evalue_str in hits:
+        hit_cand_tid = read_to_cand.get(qseqid)
+        if hit_cand_tid is None:
+            hit_cand_tid = base_id_to_cand.get(qseqid.split("|k2_taxid=")[0])
+        if hit_cand_tid is None:
+            continue
+        reads_aligned[hit_cand_tid].add(qseqid)
+        grouped[(hit_cand_tid, qseqid)].append(
+            (staxid_list, pident, evalue, bitscore, evalue_str)
+        )
+
+    for (hit_cand_tid, qseqid), q_hits in grouped.items():
+        b_max_q = max(item[3] for item in q_hits)
+        top_thresh = top_band_frac * b_max_q
+        comp_thresh = competitor_tie_frac * b_max_q
+        cand_is_viral = _is_viral_taxid(hit_cand_tid, taxdump)
+
+        # If the strictly-best bitscore is achieved exclusively by synthetic/artificial
+        # constructs (e.g., cloning vector / plasmid backbone beating any natural hit),
+        # never promote the read even when a target hit falls inside top_band_frac.
+        max_hits = [item for item in q_hits if item[3] >= b_max_q]
+        if max_hits and all(
+            bool(staxid_list)
+            and all(_is_synthetic_or_artificial_taxid(raw_h, taxdump) for raw_h in staxid_list)
+            for staxid_list, _pident, _evalue, _bitscore, _evalue_str in max_hits
+        ):
+            continue
+
+        competing_tie = False
+        for staxid_list, _pident, _evalue, bitscore, _evalue_str in q_hits:
+            if bitscore < comp_thresh:
+                continue
+            if cand_is_viral:
+                if _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump) is None and any(
+                    not _is_viral_taxid(raw_h, taxdump)
+                    and not _is_synthetic_or_artificial_taxid(raw_h, taxdump)
+                    for raw_h in staxid_list
+                ):
+                    competing_tie = True
+                    break
+            else:
+                if _has_competing_cellular_taxon(staxid_list, hit_cand_tid, taxdump):
+                    competing_tie = True
+                    break
+        if competing_tie:
+            continue
+
+        best_q_confirm: tuple[tuple[float, float, float], int, float, str] | None = None
+        for staxid_list, pident, evalue, bitscore, evalue_str in q_hits:
+            if bitscore < top_thresh:
+                continue
+            confirmed_h_tid = _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump)
+            if confirmed_h_tid is None:
+                continue
+            score_key = (bitscore, -evalue, pident)
+            if best_q_confirm is None or score_key > best_q_confirm[0]:
+                best_q_confirm = (score_key, confirmed_h_tid, pident, evalue_str)
+
+        if best_q_confirm is None:
+            continue
+        reads_confirmed[hit_cand_tid].add(qseqid)
+        prev = best_hit.get(hit_cand_tid)
+        if prev is None or best_q_confirm[0] > prev[0]:
+            best_hit[hit_cand_tid] = best_q_confirm
+
+    return reads_aligned, reads_confirmed, best_hit
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Verify unassembled Kraken2 candidate reads via multi-stage alignment."
@@ -476,7 +619,43 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--tier1-watchlist", default="", help="Optional Tier-1 TaxID watchlist file"
     )
+    parser.add_argument(
+        "--min-tier1-confirmed",
+        type=int,
+        default=3,
+        help="Minimum aligned taxon-confirmed reads required to emit is_tier1_alert=true",
+    )
+    parser.add_argument(
+        "--min-tier1-verified-fraction",
+        type=float,
+        default=0.50,
+        help="Minimum verified_fraction required to emit is_tier1_alert=true",
+    )
+    parser.add_argument(
+        "--min-tier1-kmer-bins",
+        type=int,
+        default=3,
+        help="Minimum read_dispersion_kmer_bins required to emit is_tier1_alert=true",
+    )
+    parser.add_argument(
+        "--top-band-frac",
+        type=float,
+        default=0.99,
+        help="Minimum bitscore fraction of per-read b_max to consider a hit in top band",
+    )
+    parser.add_argument(
+        "--competitor-tie-frac",
+        type=float,
+        default=0.98,
+        help="Minimum bitscore fraction of per-read b_max for a competing taxon tie to reject confirmation",
+    )
     parser.add_argument("--threads", type=int, default=4, help="CPU threads")
+    parser.add_argument(
+        "--max-target-seqs",
+        type=int,
+        default=100,
+        help="Maximum target sequences per query read for BLAST/DIAMOND verification (default: 100)",
+    )
     parser.add_argument("--evalue", default="1e-5", help="Alignment E-value threshold")
     parser.add_argument("--stub", action="store_true", help="Run in stub mode")
     return parser.parse_args(argv)
@@ -613,6 +792,7 @@ def main(argv: list[str] | None = None) -> int:
     dmnd_path = Path(args.dmnd_db.strip()) if args.dmnd_db.strip() else None
     has_dmnd = dmnd_enabled and dmnd_path is not None and dmnd_path.is_file()
 
+    max_target_seqs_str = str(max(1, args.max_target_seqs))
     stage1_confirmed_taxa: set[int] = set()
     if has_nt:
         blast_ran = True
@@ -628,7 +808,7 @@ def main(argv: list[str] | None = None) -> int:
                 "-max_hsps",
                 "1",
                 "-max_target_seqs",
-                "5",
+                max_target_seqs_str,
                 "-evalue",
                 str(args.evalue),
                 "-num_threads",
@@ -640,12 +820,17 @@ def main(argv: list[str] | None = None) -> int:
         stage1_hits = _parse_hits(stage1_out)
         all_hits.extend(stage1_hits)
         stage1_hit_qseqids = {h[0] for h in stage1_hits}
-        for qseqid, staxid_list, _pident, _evalue, _bitscore, _evalue_str in stage1_hits:
-            hit_cand_tid = read_to_cand.get(qseqid)
-            if hit_cand_tid is None:
-                hit_cand_tid = base_id_to_cand.get(qseqid.split("|k2_taxid=")[0])
-            if hit_cand_tid is not None and _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump) is not None:
-                stage1_confirmed_taxa.add(hit_cand_tid)
+        _, stage1_reads_confirmed, _ = _select_confirmed_query_hits(
+            stage1_hits,
+            read_to_cand,
+            base_id_to_cand,
+            taxdump,
+            args.top_band_frac,
+            args.competitor_tie_frac,
+        )
+        stage1_confirmed_taxa.update(
+            tid for tid, qset in stage1_reads_confirmed.items() if qset
+        )
 
     # Stage 2: dc-megablast fallback.
     # - Disabled by default against full 2.3 TB core_nt (prevents >1h walltime timeouts).
@@ -698,7 +883,7 @@ def main(argv: list[str] | None = None) -> int:
                         "-max_hsps",
                         "1",
                         "-max_target_seqs",
-                        "5",
+                        max_target_seqs_str,
                         "-evalue",
                         str(args.evalue),
                         "-num_threads",
@@ -746,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--query",
                         str(dmnd_fa),
                         "--max-target-seqs",
-                        "5",
+                        max_target_seqs_str,
                         "--evalue",
                         str(args.evalue),
                         "--threads",
@@ -763,27 +948,14 @@ def main(argv: list[str] | None = None) -> int:
                 all_hits.extend(_parse_hits(stage3_out))
 
     # Aggregate aligned / confirmed counts and best confirmed hit per candidate taxon.
-    reads_aligned: dict[int, set[str]] = defaultdict(set)
-    reads_confirmed: dict[int, set[str]] = defaultdict(set)
-    best_hit: dict[int, tuple[tuple[float, float, float], int, float, str]] = {}
-
-    for qseqid, staxid_list, pident, evalue, bitscore, evalue_str in all_hits:
-        hit_cand_tid = read_to_cand.get(qseqid)
-        if hit_cand_tid is None:
-            hit_cand_tid = base_id_to_cand.get(qseqid.split("|k2_taxid=")[0])
-        if hit_cand_tid is None:
-            continue
-
-        reads_aligned[hit_cand_tid].add(qseqid)
-        confirmed_h_tid = _confirm_hit_taxid(staxid_list, hit_cand_tid, taxdump)
-        if confirmed_h_tid is None:
-            continue
-
-        reads_confirmed[hit_cand_tid].add(qseqid)
-        score_key = (bitscore, -evalue, pident)
-        prev = best_hit.get(hit_cand_tid)
-        if prev is None or score_key > prev[0]:
-            best_hit[hit_cand_tid] = (score_key, confirmed_h_tid, pident, evalue_str)
+    reads_aligned, reads_confirmed, best_hit = _select_confirmed_query_hits(
+        all_hits,
+        read_to_cand,
+        base_id_to_cand,
+        taxdump,
+        args.top_band_frac,
+        args.competitor_tie_frac,
+    )
 
     with out_path.open("w", encoding="utf-8", newline="\n") as out_fh:
         out_fh.write(_EVIDENCE_HEADER)
@@ -805,7 +977,17 @@ def main(argv: list[str] | None = None) -> int:
                 best_pid_str = "0.0"
                 best_eval_str = ""
 
-            is_t1_alert = "true" if (verified and cand_tier1_flag.get(cand_tid, False)) else "false"
+            is_t1_alert = (
+                "true"
+                if (
+                    verified
+                    and cand_tier1_flag.get(cand_tid, False)
+                    and n_confirmed >= max(1, args.min_tier1_confirmed)
+                    and v_frac_val >= args.min_tier1_verified_fraction
+                    and cand_kmer_bins.get(cand_tid, 0) >= max(1, args.min_tier1_kmer_bins)
+                )
+                else "false"
+            )
 
             out_fh.write(
                 "\t".join(

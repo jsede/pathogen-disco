@@ -221,7 +221,7 @@ class Tier1WatchlistEntry(BaseModel):
 
 
 def default_tier1_watchlist_entries() -> list[Tier1WatchlistEntry]:
-    """Return the bundled 57-TaxID curated clinical/zoonotic/notifiable Tier-1 watchlist."""
+    """Return the bundled 59-TaxID curated clinical/zoonotic/notifiable Tier-1 watchlist."""
     specs: tuple[tuple[int, str, str, Tier1Category, str], ...] = (
         (
             11266,
@@ -240,11 +240,25 @@ def default_tier1_watchlist_entries() -> list[Tier1WatchlistEntry]:
         (1980415, "Nairoviridae", "family", "virus", "Crimean-Congo hemorrhagic fever virus"),
         (1980413, "Hantaviridae", "family", "virus", "Hantaan, Sin Nombre, Andes, Dobrava"),
         (
-            1980418,
-            "Phenuiviridae",
-            "family",
+            11584,
+            "Phlebovirus",
+            "genus",
             "virus",
-            "Rift Valley fever virus, SFTSV/Dabie bandavirus",
+            "Rift Valley fever virus, Toscana virus, sandfly fever viruses",
+        ),
+        (
+            2733256,
+            "Bandavirus",
+            "genus",
+            "virus",
+            "Dabie bandavirus (SFTSV), Heartland virus, Bhanja virus",
+        ),
+        (
+            11589,
+            "Uukuvirus",
+            "genus",
+            "virus",
+            "Uukuniemi and tick-borne phenuiviruses",
         ),
         (
             1980416,

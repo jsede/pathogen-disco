@@ -40,6 +40,7 @@ process UNASSEMBLED_VERIFY {
         --unasm_verify_dc_megablast "${dc_megablast_flag}" \\
         --dmnd-db "${dmnd_db}" \\
         --unasm_verify_dmnd_fallback "${dmnd_fallback_flag}" \\
+        --max-target-seqs 100 \\
         --threads ${task.cpus} \\
         --evalue ${params.blast_evalue} \\
         --out "${meta.id}.unassembled_evidence.tsv"

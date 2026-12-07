@@ -473,8 +473,10 @@ def evaluate_nf_memory_gb(
     *,
     params: Mapping[str, Any] | None = None,
     attempt: int = 1,
+    exit_status: int | None = None,
+    prev_mem_gb: float | None = None,
 ) -> float | None:
-    """Evaluate static Nextflow memory values or Groovy memory closures like `{ 64.GB * task.attempt }`."""
+    """Evaluate static Nextflow memory values or Groovy memory closures (including OOM-only scaling)."""
     direct = parse_nf_memory_gb(val)
     if direct is not None:
         return direct
@@ -486,6 +488,29 @@ def evaluate_nf_memory_gb(
     expr = stripped[1:-1].strip()
     param_map = params or {}
 
+    # Support OOM-only scaling closures of the form:
+    # { task.attempt == 1 ? 128.GB : (task.exitStatus in [137, 140, 265, 271] ? ... : ...) }
+    if "task.exitStatus" in expr and "task.attempt == 1" in expr:
+        base_match = re.search(
+            r"task\.attempt\s*==\s*1\s*\?\s*([0-9]+(?:\.[0-9]+)?\s*\.\s*(?:B|KB|MB|GB|TB))",
+            expr,
+        )
+        codes_match = re.search(r"task\.exitStatus\s+in\s+\[([^\]]+)\]", expr)
+        if base_match and codes_match:
+            base_gb = parse_nf_memory_gb(base_match.group(1).replace(" ", ""))
+            if base_gb is None:
+                return None
+            if attempt <= 1:
+                return base_gb
+            oom_codes = {
+                int(tok.strip())
+                for tok in codes_match.group(1).split(",")
+                if tok.strip().isdigit()
+            }
+            if exit_status is not None and exit_status in oom_codes:
+                return (prev_mem_gb + base_gb) if prev_mem_gb is not None else (base_gb * attempt)
+            return prev_mem_gb if prev_mem_gb is not None else base_gb
+
     if "?" in expr and ":" in expr:
         q_idx = expr.find("?")
         c_idx = expr.find(":", q_idx + 1)
@@ -494,7 +519,13 @@ def evaluate_nf_memory_gb(
             t_branch = expr[q_idx + 1 : c_idx].strip()
             f_branch = expr[c_idx + 1 :].strip()
             chosen = t_branch if _eval_nf_bool_condition(cond, param_map) else f_branch
-            return evaluate_nf_memory_gb(f"{{ {chosen} }}", params=param_map, attempt=attempt)
+            return evaluate_nf_memory_gb(
+                f"{{ {chosen} }}",
+                params=param_map,
+                attempt=attempt,
+                exit_status=exit_status,
+                prev_mem_gb=prev_mem_gb,
+            )
 
     # Support `<mem> * task.attempt` or `task.attempt * <mem>` or bare `<mem>`
     substituted = re.sub(r"\btask\.attempt\b", str(attempt), expr)

@@ -218,11 +218,21 @@ tier1_watchlist:
       rank: "family"
       category: "virus"
       notes: "Hantaan, Sin Nombre, Andes, Dobrava"
-    - taxid: 1980418
-      scientific_name: "Phenuiviridae"
-      rank: "family"
+    - taxid: 11584
+      scientific_name: "Phlebovirus"
+      rank: "genus"
       category: "virus"
-      notes: "Rift Valley fever virus, SFTSV/Dabie bandavirus"
+      notes: "Rift Valley fever virus, Toscana virus, sandfly fever viruses"
+    - taxid: 2733256
+      scientific_name: "Bandavirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Dabie bandavirus (SFTSV), Heartland virus, Bhanja virus"
+    - taxid: 11589
+      scientific_name: "Uukuvirus"
+      rank: "genus"
+      category: "virus"
+      notes: "Uukuniemi and tick-borne phenuiviruses"
     - taxid: 1980416
       scientific_name: "Peribunyaviridae"
       rank: "family"

@@ -13,6 +13,7 @@ from conftest import (
     REPO_ROOT,
     TRACE_REQUIRED_FIELDS,
     discover_nf_files,
+    evaluate_nf_memory_gb,
     get_nextflow_profiles,
     parse_nf_memory_gb,
     run_nextflow_config_json,
@@ -76,23 +77,69 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
     blast_cfg = process_cfg["withLabel:process_blast_chunk"]
     assert blast_cfg.get("cpus") == 8
     assert "72.GB" in str(blast_cfg.get("memory"))
+
     consensus_cfg = process_cfg["withLabel:process_consensus"]
-    assert "36.GB" in str(consensus_cfg.get("memory"))
+    assert consensus_cfg.get("cpus") == 2
+    consensus_mem_a1 = evaluate_nf_memory_gb(consensus_cfg.get("memory"), params=params_cfg, attempt=1)
+    assert consensus_mem_a1 is not None and abs(consensus_mem_a1 - 16.0) < 1e-3, (
+        f"Expected process_consensus attempt-1 memory == 16.GB, got {consensus_mem_a1} from {consensus_cfg.get('memory')!r}"
+    )
+
     unasm_kmer_cfg = process_cfg["withName:UNASSEMBLED_KMER"]
     assert "144.GB" in str(unasm_kmer_cfg.get("memory"))
     unasm_verify_cfg = process_cfg["withName:UNASSEMBLED_VERIFY"]
     assert "72.GB" in str(unasm_verify_cfg.get("memory"))
     assert "3.h" in str(unasm_verify_cfg.get("time"))
+
     metacoxi_cfg = process_cfg["withName:METACOXI_PROFILE"]
-    assert metacoxi_cfg.get("cpus") == 8
-    assert "64.GB" in str(metacoxi_cfg.get("memory"))
-    mc_jobfs_gb = parse_nf_memory_gb((metacoxi_cfg.get("ext") or {}).get("jobfs"))
-    assert mc_jobfs_gb is not None and abs(mc_jobfs_gb - 40.0) < 1e-3, (
-        f"Expected METACOXI_PROFILE ext.jobfs == 40.GB, got {(metacoxi_cfg.get('ext') or {}).get('jobfs')!r}"
+    assert metacoxi_cfg.get("cpus") == 4
+    mc_mem_a1 = evaluate_nf_memory_gb(metacoxi_cfg.get("memory"), params=params_cfg, attempt=1)
+    assert mc_mem_a1 is not None and abs(mc_mem_a1 - 32.0) < 1e-3, (
+        f"Expected METACOXI_PROFILE attempt-1 memory == 32.GB, got {mc_mem_a1} from {metacoxi_cfg.get('memory')!r}"
     )
+    mc_jobfs_gb = parse_nf_memory_gb((metacoxi_cfg.get("ext") or {}).get("jobfs"))
+    assert mc_jobfs_gb is not None and abs(mc_jobfs_gb - 10.0) < 1e-3, (
+        f"Expected METACOXI_PROFILE ext.jobfs == 10.GB, got {(metacoxi_cfg.get('ext') or {}).get('jobfs')!r}"
+    )
+
+    assemble_cfg = process_cfg["withName:ASSEMBLE"]
+    assert assemble_cfg.get("cpus") == 8
+    asm_mem_a1 = evaluate_nf_memory_gb(assemble_cfg.get("memory"), params=params_cfg, attempt=1)
+    assert asm_mem_a1 is not None and abs(asm_mem_a1 - 64.0) < 1e-3, (
+        f"Expected ASSEMBLE attempt-1 memory == 64.GB, got {asm_mem_a1} from {assemble_cfg.get('memory')!r}"
+    )
+    asm_jobfs_gb = parse_nf_memory_gb((assemble_cfg.get("ext") or {}).get("jobfs"))
+    assert asm_jobfs_gb is not None and abs(asm_jobfs_gb - 50.0) < 1e-3, (
+        f"Expected ASSEMBLE ext.jobfs == 50.GB, got {(assemble_cfg.get('ext') or {}).get('jobfs')!r}"
+    )
+
+    rrna_cfg = process_cfg["withName:RRNA_DEPLETE_RIBODETECTOR"]
+    assert rrna_cfg.get("cpus") == 8
+    rrna_mem_a1 = evaluate_nf_memory_gb(rrna_cfg.get("memory"), params=params_cfg, attempt=1)
+    assert rrna_mem_a1 is not None and abs(rrna_mem_a1 - 32.0) < 1e-3, (
+        f"Expected RRNA_DEPLETE_RIBODETECTOR attempt-1 memory == 32.GB, got {rrna_mem_a1}"
+    )
+
+    assert params_cfg.get("blast_target_bp") == 4000000
+    assert params_cfg.get("blast_max_chunks") == 10
+    assert params_cfg.get("diamond_blastp_target_records") == 100000
+    assert params_cfg.get("diamond_blastp_max_chunks") == 2
+    assert params_cfg.get("diamond_blastx_target_records") == 25000
+    assert params_cfg.get("diamond_blastx_max_chunks") == 1
     assert params_cfg.get("unasm_verify_max_reads") == 5000
     assert params_cfg.get("unasm_verify_dc_megablast") is False
     assert params_cfg.get("unasm_verify_dmnd_fallback") is False
+    assert params_cfg.get("container_tag") == "2.0.0"
+    assert params_cfg.get("core_container_tag") == "2.0.1"
+    for core_sel in ("withLabel:container_core", "withLabel:process_consensus", "withLabel:process_batch_qc"):
+        assert str((process_cfg.get(core_sel) or {}).get("container") or "").endswith(
+            "/pathogen-disco-core:2.0.1"
+        ), f"Expected {core_sel} container to use core_container_tag 2.0.1, got {process_cfg.get(core_sel)!r}"
+    for bio_role in ("qc", "assemble", "kmer", "rrna", "align"):
+        bio_sel = f"withLabel:container_{bio_role}"
+        assert str((process_cfg.get(bio_sel) or {}).get("container") or "").endswith(
+            f"/pathogen-disco-{bio_role}:2.0.0"
+        ), f"Expected {bio_sel} container to stay on container_tag 2.0.0, got {process_cfg.get(bio_sel)!r}"
 
     base_config_path = REPO_ROOT / "conf" / "base.config"
     assert base_config_path.exists(), f"Missing {base_config_path}"
@@ -104,7 +151,7 @@ def test_t1_fa2_02_base_config_resource_labels_and_diamond_jobfs(tmp_path: Path)
 
 
 def test_t1_fa2_03_gadi_profile_locked_site_constants(tmp_path: Path) -> None:
-    """T1-FA2-03: Gadi profile locks on47, 5-project storage string, module versions, and Singularity cache."""
+    """T1-FA2-03: Gadi profile locks on47, 3-root storage string (no bk56), module versions, and Singularity cache."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     params = cfg.get("params", {})
     singularity = cfg.get("singularity", {})
@@ -112,8 +159,10 @@ def test_t1_fa2_03_gadi_profile_locked_site_constants(tmp_path: Path) -> None:
     assert params.get("gadi_project") == "on47"
     assert (
         params.get("gadi_storage_projects")
-        == "scratch/on47+gdata/on47+gdata/xb25+scratch/bk56+gdata/bk56"
+        == "scratch/on47+gdata/on47+gdata/xb25"
     )
+    gadi_text = (REPO_ROOT / "conf" / "profiles" / "gadi.config").read_text(encoding="utf-8")
+    assert "bk56" not in gadi_text, "Dead project bk56 must be removed from conf/profiles/gadi.config"
     assert params.get("nextflow_module") == "nextflow/25.10.4"
     assert params.get("singularity_module") == "singularity"
 
@@ -134,6 +183,7 @@ def test_t1_fa2_04_gadi_executor_cache_scratch_and_no_dup_dash_p(tmp_path: Path)
     env_cfg = cfg.get("env", {})
 
     assert params_cfg.get("gadi_queue_standard") == "normalbw"
+    assert params_cfg.get("gadi_queue_rrna") == "normalbw"
     assert exec_cfg.get("queueSize") == 200
     assert exec_cfg.get("submitRateLimit") == "30/1min"
     assert "PBS_JOBFS" in str(sing_cfg.get("envWhitelist") or "")

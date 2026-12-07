@@ -1591,9 +1591,20 @@ def test_t5_22_host_deplete_bt2l_bbmap_xmx_and_metacoxi_filter(tmp_path: Path) -
         "#!/usr/bin/env python3\n"
         "import argparse; from pathlib import Path\n"
         "p = argparse.ArgumentParser()\n"
-        "p.add_argument('--in-bam'); p.add_argument('--mode'); p.add_argument('--out-host-bam'); p.add_argument('--out-nonhost-bam'); p.add_argument('--threads')\n"
+        "p.add_argument('--in-bam'); p.add_argument('--mode')\n"
+        "p.add_argument('--out-host-bam', default=None)\n"
+        "p.add_argument('--out-nonhost-bam', required=True)\n"
+        "p.add_argument('--out-pileup', default=None)\n"
+        "p.add_argument('--threads', default='1')\n"
         "a = p.parse_args()\n"
-        "Path(a.out_host_bam).write_text('MOCK'); Path(a.out_nonhost_bam).write_text('MOCK')\n",
+        "Path(a.out_nonhost_bam).write_text('MOCK')\n"
+        "if a.out_host_bam:\n"
+        "    Path(a.out_host_bam).write_text('MOCK')\n"
+        "if a.out_pileup:\n"
+        "    Path(a.out_pileup).write_text(\n"
+        "        '#ID\\tAvg_fold\\tLength\\tRef_GC\\tCovered_percent\\tCovered_bases\\tPlus_reads\\tMinus_reads\\tRead_GC\\tMedian_fold\\tStd_Dev\\n'\n"
+        "        'NC_060925.1\\t0.1\\t1000\\t0.0\\t10.0\\t100\\t1\\t0\\t0.5\\t0\\t0.0\\n'\n"
+        "    )\n",
         encoding="utf-8",
     )
     (bin_dir / "pileup.sh").write_text(
@@ -1658,12 +1669,17 @@ def test_t5_22_host_deplete_bt2l_bbmap_xmx_and_metacoxi_filter(tmp_path: Path) -
     )
     assert ok_proc.returncode == 0, f"HOST_DEPLETE(.1.bt2l) / METACOXI failed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
     log_txt = args_log.read_text(encoding="utf-8")
-    assert "-Xmx5734m" in log_txt, f"Expected -Xmx5734m (70% of 8 GB) on pileup.sh, got:\n{log_txt}"
+    pileup_calls = [ln for ln in log_txt.splitlines() if ln.startswith("PILEUP_ARGS=")]
+    assert len(pileup_calls) == 1, f"Expected pileup.sh ONLY from METACOXI_PROFILE (not HOST_DEPLETE), got:\n{log_txt}"
+    assert "-Xmx5734m" in pileup_calls[0], f"Expected -Xmx5734m (70% of 8 GB) on pileup.sh, got:\n{log_txt}"
     assert any(
         ln.startswith("BT2_ARGS=") and "--no-unal" in ln and str(mc_prefix) in ln
         for ln in log_txt.splitlines()
     ), f"Expected METACOXI_PROFILE bowtie2 to pass --no-unal without -S, got:\n{log_txt}"
     assert not list((tmp_path / "work_ok").rglob("*.sam")), "Aligners must stream directly without writing .sam files to JobFS"
+    assert not list((tmp_path / "work_ok").rglob("host_aligned.bam")), "HOST_DEPLETE must not create host_aligned.bam"
+    host_pileups = list((tmp_path / "work_ok").rglob("S1_host.pileup.tsv"))
+    assert host_pileups, "Missing S1_host.pileup.tsv from HOST_DEPLETE"
     mc_pileups = list((tmp_path / "work_ok").rglob("S1_metacoxi.pileup.tsv"))
     assert mc_pileups, "Missing S1_metacoxi.pileup.tsv"
     mc_text = mc_pileups[0].read_text(encoding="utf-8")

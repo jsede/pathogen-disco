@@ -178,6 +178,7 @@ PYEOF
         ${override_flag} \\
         --mode "${effective_mode}" \\
         --input-type "${effective_input_type}" \\
+        --specimen-class "${effective_specimen_class}" \\
         --host "\${RESOLVED_HOST}" \\
         \${SITE_ROOT_ARGS[@]+"\${SITE_ROOT_ARGS[@]}"} \\
         ${xtalk_flag} \\
@@ -304,6 +305,7 @@ PYEOF
         ${override_flag} \\
         --mode "${effective_mode}" \\
         --input-type "${effective_input_type}" \\
+        --specimen-class "${effective_specimen_class}" \\
         --host "\${RESOLVED_HOST}" \\
         \${SITE_ROOT_ARGS[@]+"\${SITE_ROOT_ARGS[@]}"} \\
         ${xtalk_flag} \\

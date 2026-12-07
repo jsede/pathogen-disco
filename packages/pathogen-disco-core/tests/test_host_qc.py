@@ -1148,3 +1148,331 @@ def test_metacoxi_bold_na_sentinels_rank_fallback_and_all_na_skip(tmp_path: Path
     )
     with pytest.raises(SchemaValidationError, match="Invalid Species_Taxid"):
         profile_metacoxi("S_BAD", RunMode.CLINICAL, pileup_bad, bad_meta)
+
+
+def test_metacoxi_zero_human_reads_never_concordant(tmp_path: Path) -> None:
+    """P1 #11: clinical/wildlife samples with vert_total > 0 and declared_vert_reads == 0 are NEVER concordant."""
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {
+                "Accession": "COI_MOUSE",
+                "Species": "Mus musculus",
+                "Species_Taxid": 10090,
+                "Genus": "Mus",
+                "Genus_Taxid": 10088,
+                "Family": "Muridae",
+                "Family_Taxid": 10066,
+                "Order": "Rodentia",
+                "Order_Taxid": 9989,
+                "host": "Mus musculus",
+            },
+            {
+                "Accession": "COI_RAT",
+                "Species": "Rattus norvegicus",
+                "Species_Taxid": 10116,
+                "Genus": "Rattus",
+                "Genus_Taxid": 10114,
+                "Family": "Muridae",
+                "Family_Taxid": 10066,
+                "Order": "Rodentia",
+                "Order_Taxid": 9989,
+                "host": "Rattus norvegicus",
+            },
+            {
+                "Accession": "COI_PIG",
+                "Species": "Sus scrofa",
+                "Species_Taxid": 9823,
+                "Genus": "Sus",
+                "Genus_Taxid": 9822,
+                "Family": "Suidae",
+                "Family_Taxid": 9821,
+                "Order": "Artiodactyla",
+                "Order_Taxid": 91561,
+                "host": "Sus scrofa",
+            },
+        ],
+    )
+    # 40% / 35% / 25% non-human vertebrates -> top_vert_frac=0.40 < 0.50, declared_vert_reads=0
+    pileup = _write_pileup(
+        tmp_path / "zero_human.tsv",
+        [
+            ["COI_MOUSE", 20.0, 658, 0.42, 80.0, 520, 20, 20, 0.42, 20.0, 1.0],
+            ["COI_RAT", 18.0, 658, 0.42, 75.0, 490, 18, 17, 0.42, 18.0, 1.0],
+            ["COI_PIG", 12.0, 658, 0.42, 60.0, 390, 13, 12, 0.42, 12.0, 1.0],
+        ],
+    )
+    _, info_clin = profile_metacoxi(
+        "C_ZERO_HUMAN",
+        RunMode.CLINICAL,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert info_clin["host_coi_concordant"] is False
+    assert "HOST_COI_MISMATCH" in info_clin["qc_flags"]
+
+    _, info_wild = profile_metacoxi(
+        "W_ZERO_HUMAN",
+        RunMode.WILDLIFE,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert info_wild["host_coi_concordant"] is False
+    assert "HOST_COI_MISMATCH" in info_wild["qc_flags"]
+
+
+def test_metacoxi_species_pre_aggregation_before_min_reads(tmp_path: Path) -> None:
+    """P1 #11: per-accession coverage gates stay pre-join; metacoxi_min_reads applies post-aggregation."""
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {"Accession": f"HS_{i}", "Species": "Homo sapiens", "Species_Taxid": 9606}
+            for i in range(5)
+        ]
+        + [
+            {
+                "Accession": "MM_9",
+                "Species": "Mus musculus",
+                "Species_Taxid": 10090,
+                "Genus": "Mus",
+                "Genus_Taxid": 10088,
+                "host": "Mus musculus",
+            }
+        ],
+    )
+    pileup = _write_pileup(
+        tmp_path / "split_haplotypes.tsv",
+        [
+            ["HS_0", 2.0, 658, 0.42, 30.0, 190, 2, 1, 0.42, 2.0, 0.5],
+            ["HS_1", 2.0, 658, 0.42, 30.0, 190, 2, 1, 0.42, 2.0, 0.5],
+            ["HS_2", 2.0, 658, 0.42, 30.0, 190, 2, 1, 0.42, 2.0, 0.5],
+            ["HS_3", 2.0, 658, 0.42, 30.0, 190, 2, 1, 0.42, 2.0, 0.5],
+            # Fails Covered_bases (100 < 150) -> dropped per-accession despite 20 reads
+            ["HS_4", 10.0, 658, 0.42, 30.0, 100, 10, 10, 0.42, 10.0, 0.5],
+            # Single-accession non-host with 9 reads (< 10) -> dropped post-aggregation
+            ["MM_9", 5.0, 658, 0.42, 80.0, 500, 5, 4, 0.42, 5.0, 0.5],
+        ],
+    )
+    df, info = profile_metacoxi(
+        "S_SPLIT_HAP",
+        RunMode.CLINICAL,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert df.height == 1
+    assert df["species_name"].to_list() == ["Homo sapiens"]
+    assert df["total_reads"].to_list() == [12]
+    assert df["n_accessions"].to_list() == [4]
+    assert info["host_coi_concordant"] is True
+    assert "Mus musculus" not in info["species_table"]
+
+
+def test_metacoxi_control_skip_via_cli_and_python(tmp_path: Path) -> None:
+    """P1 #11: negative & positive controls skip HOST_COI_MISMATCH and emit host_coi_concordant=None."""
+    from typer.testing import CliRunner
+
+    from pathogen_disco.cli import app
+
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta.tsv",
+        [
+            {
+                "Accession": "CTRL_FISH",
+                "Species": "Salmo salar",
+                "Species_Taxid": 8030,
+                "Class": "Actinopterygii",
+                "Class_Taxid": 7898,
+                "Genus": "Salmo",
+                "Genus_Taxid": 8028,
+                "host": "Salmo salar",
+            }
+        ],
+    )
+    pileup = _write_pileup(
+        tmp_path / "ctrl_cov.tsv",
+        [["CTRL_FISH", 15.0, 658, 0.44, 80.0, 520, 10, 10, 0.44, 15.0, 1.0]],
+    )
+    _, info_ntc = profile_metacoxi(
+        "Blank_1",
+        RunMode.CLINICAL,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+        is_negative_control=True,
+    )
+    assert info_ntc["host_coi_concordant"] is None
+    assert "HOST_COI_MISMATCH" not in info_ntc["qc_flags"]
+
+    _, info_pos = profile_metacoxi(
+        "Zymo_1",
+        RunMode.CLINICAL,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+        is_positive_control=True,
+    )
+    assert info_pos["host_coi_concordant"] is None
+    assert "HOST_COI_MISMATCH" not in info_pos["qc_flags"]
+
+    host_spec_path = tmp_path / "host_spec.json"
+    host_spec_path.write_text(json.dumps(_human_host_spec().model_dump(mode="json")), encoding="utf-8")
+    runner = CliRunner()
+    for sid, flag in (("Blank_1_CLI", "--is-negative-control"), ("Zymo_1_CLI", "--is-positive-control")):
+        qc_json = tmp_path / f"{sid}.host_qc.json"
+        mc_tsv = tmp_path / f"{sid}.metacoxi.tsv"
+        res = runner.invoke(
+            app,
+            [
+                "qc-host",
+                "--sample-id",
+                sid,
+                "--mode",
+                "clinical",
+                "--input-type",
+                "dna",
+                "--host-spec",
+                str(host_spec_path),
+                "--host",
+                "Homo_sapiens",
+                "--metacoxi-pileup",
+                str(pileup),
+                "--metacoxi-metadata",
+                str(meta),
+                flag,
+                "--out-qc-json",
+                str(qc_json),
+                "--out-metacoxi-tsv",
+                str(mc_tsv),
+            ],
+        )
+        assert res.exit_code == 0, res.output
+        payload = json.loads(qc_json.read_text(encoding="utf-8"))
+        assert payload["host_coi_concordant"] is None
+        assert "HOST_COI_MISMATCH" not in payload["qc_flags"]
+        assert "SAMPLE_SWAP_OR_CROSS_SPECIES_CONTAMINATION" not in payload["qc_flags"]
+
+
+def test_metacoxi_contaminated_coi_blocklist(tmp_path: Path) -> None:
+    """P1 #11: known contaminated COI accessions are excluded while unblocked wildlife detections stay intact."""
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta_bl.tsv",
+        [
+            {"Accession": "HS_REAL", "Species": "Homo sapiens", "Species_Taxid": 9606},
+            {
+                "Accession": "MH776986",
+                "Species": "Distichodus rostratus",
+                "Species_Taxid": 1027345,
+                "Class": "Actinopterygii",
+                "Class_Taxid": 7898,
+            },
+            {
+                "Accession": "MH776981.1",
+                "Species": "Clarias gabonensis",
+                "Species_Taxid": 322707,
+                "Class": "Actinopterygii",
+                "Class_Taxid": 7898,
+            },
+            {
+                "Accession": "KM578803",
+                "Species": "Dermestes lardarius",
+                "Species_Taxid": 219542,
+                "Phylum": "Arthropoda",
+                "Class": "Insecta",
+            },
+            {
+                "Accession": "JQ350477",
+                "Species": "Dipodidae sp. ETBM022-11",
+                "Species_Taxid": 1147103,
+            },
+            {
+                "Accession": "WILD_DERM_1",
+                "Species": "Dermestes lardarius",
+                "Species_Taxid": 219542,
+                "Phylum": "Arthropoda",
+                "Class": "Insecta",
+            },
+        ],
+    )
+    pileup_clin = _write_pileup(
+        tmp_path / "clin_bl.tsv",
+        [
+            ["HS_REAL", 15.0, 658, 0.42, 70.0, 460, 20, 20, 0.42, 15.0, 1.0],
+            ["MH776986", 40.0, 637, 0.42, 100.0, 637, 200, 221, 0.42, 40.0, 2.0],
+            ["MH776981.1", 35.0, 633, 0.42, 100.0, 633, 180, 180, 0.42, 35.0, 2.0],
+            ["KM578803", 25.0, 346, 0.40, 96.0, 332, 60, 60, 0.40, 25.0, 1.0],
+            ["JQ350477", 20.0, 661, 0.42, 68.0, 451, 100, 103, 0.42, 20.0, 1.0],
+        ],
+    )
+    df_clin, info_clin = profile_metacoxi(
+        "ICU_BL",
+        RunMode.CLINICAL,
+        pileup_clin,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+    )
+    assert df_clin["species_name"].to_list() == ["Homo sapiens"]
+    assert list(info_clin["species_table"].keys()) == ["Homo sapiens"]
+    assert info_clin["host_coi_concordant"] is True
+
+    # Unblocked accession of Dermestes lardarius in wildlife mode is NOT blocked
+    pileup_wild = _write_pileup(
+        tmp_path / "wild_ok.tsv",
+        [["WILD_DERM_1", 20.0, 346, 0.40, 90.0, 310, 30, 30, 0.40, 20.0, 1.0]],
+    )
+    df_wild, info_wild = profile_metacoxi(
+        "WILD_OK",
+        RunMode.WILDLIFE,
+        pileup_wild,
+        meta,
+        declared_host_taxid=9402,
+    )
+    assert df_wild["species_name"].to_list() == ["Dermestes lardarius"]
+    assert "Dermestes lardarius" in info_wild["species_table"]
+
+
+def test_metacoxi_active_taxid_synonym_canonicalization(tmp_path: Path) -> None:
+    """Low Challenge 2: accessions sharing an active Species_Taxid with different Species strings merge canonically."""
+    taxdump = tmp_path / "taxdump"
+    taxdump.mkdir()
+    (taxdump / "names.dmp").write_text(
+        "9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        encoding="utf-8",
+    )
+    meta = _write_metacoxi_meta(
+        tmp_path / "meta_syn.tsv",
+        [
+            {"Accession": "HS_SYN_1", "Species": "Homo sapiens", "Species_Taxid": 9606},
+            {"Accession": "HS_SYN_2", "Species": "Homo sapiens sapiens", "Species_Taxid": 9606},
+        ],
+    )
+    pileup = _write_pileup(
+        tmp_path / "cov_syn.tsv",
+        [
+            ["HS_SYN_1", 5.0, 658, 0.42, 60.0, 400, 3, 2, 0.42, 5.0, 1.0],
+            ["HS_SYN_2", 5.0, 658, 0.42, 60.0, 400, 3, 2, 0.42, 5.0, 1.0],
+        ],
+    )
+    df, info = profile_metacoxi(
+        "S_ACTIVE_SYN",
+        RunMode.CLINICAL,
+        pileup,
+        meta,
+        declared_host_taxid=9606,
+        declared_host_name="Homo_sapiens",
+        taxdump_dir=taxdump,
+    )
+    assert df.height == 1
+    assert df["species_taxid"].to_list() == [9606]
+    assert df["species_name"].to_list() == ["Homo sapiens"]
+    assert df["n_accessions"].to_list() == [2]
+    assert df["total_reads"].to_list() == [10]
+    assert info["host_coi_concordant"] is True

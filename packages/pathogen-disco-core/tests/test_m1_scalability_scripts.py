@@ -759,7 +759,7 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
         "\n".join(
             [
                 "taxid\tscientific_name\tread_pairs\tdistinct_kmer_positions\tread_dispersion_kmer_bins\trpm_total_reads\treads_sampled_for_verify\tmean_k2_conf\tpriority_tier\tis_tier1_candidate",
-                "2697049\tSevere acute respiratory syndrome coronavirus 2\t2\t40\t2\t20.0\t2\t0.9000\t1\ttrue",
+                "2697049\tSevere acute respiratory syndrome coronavirus 2\t4\t80\t4\t40.0\t4\t0.9000\t1\ttrue",
                 "11072\tJapanese encephalitis virus\t1\t20\t2\t10.0\t1\t0.8500\t1\ttrue",
                 "3047779\tCucumber green mottle mosaic virus\t4\t80\t2\t40.0\t1\t0.8200\t1\ttrue",
                 "10847\tEnterobacteria phage phiX174\t1\t20\t2\t10.0\t1\t0.8000\t1\ttrue",
@@ -775,6 +775,10 @@ def test_verify_unassembled_stages_taxdump_fallback_and_consensus(tmp_path: Path
             [
                 ">r_sars_1|k2_taxid=2697049|k2_conf=0.90",
                 "ACGT" * 20,
+                ">r_sars_1b|k2_taxid=2697049|k2_conf=0.89",
+                "ACGA" * 20,
+                ">r_sars_1c|k2_taxid=2697049|k2_conf=0.89",
+                "ACGC" * 20,
                 ">r_sars_2|k2_taxid=2697049|k2_conf=0.88",
                 "TGCA" * 20,
                 ">r_jev_1|k2_taxid=11072|k2_conf=0.85",
@@ -811,6 +815,8 @@ with open({str(invocations_log)!r}, "a", encoding="utf-8") as log:
 
 if task == "megablast":
     print("r_sars_1|k2_taxid=2697049|k2_conf=0.90\\t9606;999999\\t99.5\\t1e-30\\t145.0")
+    print("r_sars_1b|k2_taxid=2697049|k2_conf=0.89\\t2697049\\t99.5\\t1e-30\\t145.0")
+    print("r_sars_1c|k2_taxid=2697049|k2_conf=0.89\\t2697049\\t99.5\\t1e-30\\t145.0")
     print("r_fp_1|k2_taxid=10847|k2_conf=0.80\\t9606\\t98.0\\t1e-20\\t110.0")
 elif task == "dc-megablast":
     assert "r_sars_1|k2_taxid=2697049|k2_conf=0.90" not in qids
@@ -873,7 +879,7 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
     df_a = read_unassembled_evidence(out_default)
     by_tid_a = {int(r["taxid"]): r for r in df_a.iter_rows(named=True)}
     assert by_tid_a[2697049]["verified_by_alignment"] is True
-    assert by_tid_a[2697049]["reads_taxon_confirmed"] == 1
+    assert by_tid_a[2697049]["reads_taxon_confirmed"] == 3
     assert by_tid_a[2697049]["is_tier1_alert"] is True
     assert by_tid_a[11072]["verified_by_alignment"] is False
     assert by_tid_a[11072]["best_hit_evalue"] is None
@@ -965,13 +971,13 @@ print("r_jev_1|k2_taxid=11072|k2_conf=0.85\\t11072\\t88.0\\t5e-14\\t82.0")
 
     df_c = read_unassembled_evidence(out_with_dmnd)
     by_tid_c = {int(r["taxid"]): r for r in df_c.iter_rows(named=True)}
-    assert by_tid_c[2697049]["reads_taxon_confirmed"] == 2
+    assert by_tid_c[2697049]["reads_taxon_confirmed"] == 4
     assert by_tid_c[2697049]["verified_fraction"] == pytest.approx(1.0)
     assert by_tid_c[2697049]["is_tier1_alert"] is True
     assert by_tid_c[11072]["verified_by_alignment"] is True
     assert by_tid_c[11072]["best_hit_taxid"] == 11072
     assert by_tid_c[11072]["best_hit_evalue"] == pytest.approx(5e-14)
-    assert by_tid_c[11072]["is_tier1_alert"] is True
+    assert by_tid_c[11072]["is_tier1_alert"] is False
     assert by_tid_c[3047779]["verified_by_alignment"] is True
     assert by_tid_c[3047779]["is_tier1_alert"] is False
 
@@ -1305,7 +1311,7 @@ if task == "megablast":
     )
     ev_df = read_unassembled_evidence(ev_tsv)
     ev_by_tid = {int(r["taxid"]): r for r in ev_df.iter_rows(named=True)}
-    assert ev_by_tid[487]["is_tier1_alert"] is True
+    assert ev_by_tid[487]["is_tier1_alert"] is False
     assert ev_by_tid[487]["verified_by_alignment"] is True
     assert ev_by_tid[573]["is_tier1_alert"] is False
     assert ev_by_tid[573]["verified_by_alignment"] is True

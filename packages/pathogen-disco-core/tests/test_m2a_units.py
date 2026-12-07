@@ -103,12 +103,14 @@ def _make_merged_hit(
 
 def test_tier1_watchlist_defaults_and_validation() -> None:
     entries = default_tier1_watchlist_entries()
-    assert len(entries) == 57
+    assert len(entries) == 59
     cfg = default_tier1_watchlist_config()
     assert cfg.version == DEFAULT_TIER1_WATCHLIST_VERSION
     assert cfg.source == "pathogen-disco-curated-default"
     assert cfg.match_descendants is True
-    assert len(cfg.taxids) == 57
+    assert len(cfg.taxids) == 59
+    assert 1980418 not in cfg.taxids
+    assert {11584, 2733256, 11589, 11244} & cfg.taxids == {11584, 2733256, 11589}
     assert 11266 in cfg.taxids
     assert 3052225 in cfg.taxids
     assert 1392 in cfg.taxids
@@ -149,12 +151,14 @@ def test_manifests_pin_tier1_watchlist_and_override_updates_sha() -> None:
     for name in ("db_manifest.yaml", "mini_manifest.yaml"):
         manifest, sha = load_manifest(repo_root / name)
         assert manifest.tier1_watchlist.version == DEFAULT_TIER1_WATCHLIST_VERSION
-        assert len(manifest.tier1_watchlist.entries) == 57
+        assert len(manifest.tier1_watchlist.entries) == 59
         assert 11118 in manifest.tier1_watchlist.taxids
+        assert 1980418 not in manifest.tier1_watchlist.taxids
+        assert {11584, 2733256, 11589}.issubset(manifest.tier1_watchlist.taxids)
         assert len(sha) == 64
 
     default_m = default_gadi_manifest()
-    assert len(default_m.tier1_watchlist.entries) == 57
+    assert len(default_m.tier1_watchlist.entries) == 59
     assert isinstance(default_m, DatabaseManifest)
 
     sha_before = compute_manifest_sha256(default_m)

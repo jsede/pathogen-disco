@@ -890,3 +890,126 @@ def test_preflight_m1a_host_indexes_bom_and_optional_db_skip_provenance(tmp_path
         "KRAKEN2_RRNA_SKIPPED_NO_DB",
         "AMRFINDER_SKIPPED_NO_DB",
     ]
+
+
+def test_preflight_specimen_class_cli_and_samplesheet_inference(tmp_path: Path) -> None:
+    """P2 #17c: --specimen-class propagates to provenance.json & preflight_report.json, with single-class inference fallback."""
+    from pathogen_disco.schemas.config import SpecimenClass
+
+    manifest_path = _create_valid_manifest_fixture(tmp_path)
+    fq1 = tmp_path / "reads" / "S1_R1.fastq.gz"
+    fq2 = tmp_path / "reads" / "S1_R2.fastq.gz"
+    ntc1 = tmp_path / "reads" / "NTC_R1.fastq.gz"
+    ntc2 = tmp_path / "reads" / "NTC_R2.fastq.gz"
+    for f in (fq1, fq2, ntc1, ntc2):
+        _write_gz_fastq(f)
+
+    sheet_ns = _write_samplesheet(
+        tmp_path / "sheet_ns.csv",
+        [
+            {
+                "sample_id": "S1",
+                "fastq_1": str(fq1),
+                "fastq_2": str(fq2),
+                "flowcell_lane": "L001",
+                "i7_index": "AAAA",
+                "i5_index": "TTTT",
+                "is_negative_control": "false",
+                "specimen_class": "non_sterile",
+            },
+            {
+                "sample_id": "NTC_1",
+                "fastq_1": str(ntc1),
+                "fastq_2": str(ntc2),
+                "flowcell_lane": "L001",
+                "i7_index": "CCCC",
+                "i5_index": "GGGG",
+                "is_negative_control": "true",
+                "specimen_class": "non_sterile",
+            },
+        ],
+    )
+    out_rep = tmp_path / "cli_rep.json"
+    out_prov = tmp_path / "cli_prov.json"
+    res = CliRunner().invoke(
+        app,
+        [
+            "preflight",
+            "--samplesheet",
+            str(sheet_ns),
+            "--manifest",
+            str(manifest_path),
+            "--mode",
+            "clinical",
+            "--input-type",
+            "dna",
+            "--host",
+            "Homo_sapiens",
+            "--specimen-class",
+            "non_sterile",
+            "--out",
+            str(out_rep),
+            "--provenance-out",
+            str(out_prov),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    rep_json = json.loads(out_rep.read_text(encoding="utf-8"))
+    assert rep_json["specimen_class"] == "non_sterile"
+    prov_cli = ProvenanceBundle.model_validate_json(out_prov.read_text(encoding="utf-8"))
+    assert prov_cli.specimen_class == SpecimenClass.NON_STERILE
+
+    # Single-class samplesheet inference when specimen_class is omitted/unspecified
+    inf_rep = tmp_path / "inf_rep.json"
+    inf_prov = tmp_path / "inf_prov.json"
+    code_inf, _ = run_preflight(
+        samplesheet=sheet_ns,
+        manifest_path=manifest_path,
+        mode=RunMode.CLINICAL,
+        input_type=InputType.DNA,
+        host="Homo_sapiens",
+        out_report=inf_rep,
+        out_provenance=inf_prov,
+    )
+    assert code_inf == 0
+    assert ProvenanceBundle.model_validate_json(inf_prov.read_text(encoding="utf-8")).specimen_class == SpecimenClass.NON_STERILE
+
+    # Mixed sterile + non_sterile samplesheet -> remains UNSPECIFIED when specimen_class omitted
+    sheet_mixed = _write_samplesheet(
+        tmp_path / "sheet_mixed.csv",
+        [
+            {
+                "sample_id": "S1",
+                "fastq_1": str(fq1),
+                "fastq_2": str(fq2),
+                "flowcell_lane": "L001",
+                "i7_index": "AAAA",
+                "i5_index": "TTTT",
+                "is_negative_control": "false",
+                "specimen_class": "sterile",
+            },
+            {
+                "sample_id": "NTC_1",
+                "fastq_1": str(ntc1),
+                "fastq_2": str(ntc2),
+                "flowcell_lane": "L001",
+                "i7_index": "CCCC",
+                "i5_index": "GGGG",
+                "is_negative_control": "true",
+                "specimen_class": "non_sterile",
+            },
+        ],
+    )
+    mix_rep = tmp_path / "mix_rep.json"
+    mix_prov = tmp_path / "mix_prov.json"
+    code_mix, _ = run_preflight(
+        samplesheet=sheet_mixed,
+        manifest_path=manifest_path,
+        mode=RunMode.CLINICAL,
+        input_type=InputType.DNA,
+        host="Homo_sapiens",
+        out_report=mix_rep,
+        out_provenance=mix_prov,
+    )
+    assert code_mix == 0
+    assert ProvenanceBundle.model_validate_json(mix_prov.read_text(encoding="utf-8")).specimen_class == SpecimenClass.UNSPECIFIED

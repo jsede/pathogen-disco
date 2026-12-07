@@ -65,6 +65,9 @@ def run_qc_host(
     out_qc_json: Path | None = None,
     out_metacoxi_tsv: Path | None = None,
     out_sex_tsv: Path | None = None,
+    is_negative_control: bool = False,
+    is_positive_control: bool = False,
+    coi_blocklist: Path | None = None,
 ) -> QCStatus:
     """Run host QC, MetaCOXI profiling, sex check, and rRNA depletion audit (implemented in M2)."""
     cfg = config or RunConfig(mode=mode, input_type=input_type)
@@ -121,6 +124,9 @@ def run_qc_host(
             taxdump_dir=resolved_taxdump_dir,
             coi_taxid_slice=coi_taxid_slice,
             config=cfg,
+            is_negative_control=is_negative_control,
+            is_positive_control=is_positive_control,
+            coi_blocklist_path=coi_blocklist,
         )
         updates["host_coi_top_taxid"] = metacoxi_meta["host_coi_top_taxid"]
         updates["host_coi_top_name"] = metacoxi_meta["host_coi_top_name"]

@@ -1986,3 +1986,683 @@ assert(chimeraRow && chimeraRow.children[2].textContent === "— (Chimera)", "Ex
         check=False,
     )
     assert run.returncode == 0, f"Node DOM test failed:\nSTDOUT: {run.stdout}\nSTDERR: {run.stderr}"
+
+
+def _node_check_inline_js(html_text: str, tmp_path: Path, name: str) -> None:
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "Node.js is required for syntax check"
+    scripts = re.findall(r"<script>(.*?)</script>", html_text, flags=re.DOTALL)
+    assert scripts, f"Missing inline <script> in {name}"
+    js_file = tmp_path / f"{name}.js"
+    js_file.write_text("\n".join(scripts), encoding="utf-8")
+    proc = subprocess.run(
+        [node_bin, "--check", str(js_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node --check failed for {name}: {proc.stderr}"
+
+
+def test_tier1_alert_counts_assembled_and_trace_calls_and_kpi6_clonal_split(
+    tmp_path: Path,
+) -> None:
+    """P0 #2 & P2 #17c: _is_tier1_alert counts assembled + trace calls (not Tab 2), and KPI #6 splits Clonal."""
+    from pathogen_disco.reporting.exporter import _is_tier1_alert as exp_is_tier1
+    from pathogen_disco.reporting.templates.html_builder import _is_tier1_alert as html_is_tier1
+
+    fluc = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=2955935,
+        scientific_name="Gammainfluenzavirus influenzae",
+        rank="species",
+        kingdom_group=KingdomGroup.VIRUSES,
+        confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        n_contigs=12,
+        total_assembled_bp=13_000,
+        total_reads_attributed=4_000,
+        rpm_total_reads=200.0,
+        is_tier1_alert=True,
+        is_curated_pathogen=True,
+        mode=RunMode.CLINICAL,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+    crypto = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=5207,
+        scientific_name="Cryptococcus neoformans",
+        rank="species",
+        kingdom_group=KingdomGroup.FUNGI,
+        confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+        n_contigs=10,
+        total_assembled_bp=50_000,
+        total_reads_attributed=1_500,
+        rpm_total_reads=75.0,
+        is_tier1_alert=True,
+        is_curated_pathogen=True,
+        mode=RunMode.CLINICAL,
+        specimen_class=SpecimenClass.NON_STERILE,
+    )
+    clonal = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=77001,
+        scientific_name="Clonal bacterium",
+        rank="species",
+        kingdom_group=KingdomGroup.BACTERIA,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.CLONAL_STACK_ARTIFACT,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=400,
+        total_reads_attributed=50,
+        rpm_total_reads=2.5,
+        mode=RunMode.CLINICAL,
+    )
+    kitome = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=77002,
+        scientific_name="Kitome bacterium",
+        rank="species",
+        kingdom_group=KingdomGroup.BACTERIA,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.LIKELY_KITOME,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=400,
+        total_reads_attributed=40,
+        rpm_total_reads=2.0,
+        mode=RunMode.CLINICAL,
+    )
+    hop = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=77003,
+        scientific_name="Hopped virus",
+        rank="species",
+        kingdom_group=KingdomGroup.VIRUSES,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.INDEX_HOP_SUSPECT,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=500,
+        total_reads_attributed=30,
+        rpm_total_reads=1.5,
+        mode=RunMode.CLINICAL,
+    )
+    other_q = TaxonSummaryCall(
+        sample_id="S_FLUC",
+        taxid=77004,
+        scientific_name="Repeat artifact",
+        rank="species",
+        kingdom_group=KingdomGroup.UNCLASSIFIED,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.DB_CONTAMINANT_OR_REPEAT,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=300,
+        total_reads_attributed=20,
+        rpm_total_reads=1.0,
+        mode=RunMode.CLINICAL,
+    )
+    ntc_trace = TaxonSummaryCall(
+        sample_id="S_NTC",
+        taxid=1392,
+        scientific_name="Bacillus anthracis",
+        rank="species",
+        kingdom_group=KingdomGroup.BACTERIA,
+        confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+        quarantine_status=QuarantineStatus.CLEAN,
+        evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+        assembly_status="unassembled_read_rescue",
+        n_contigs=0,
+        total_assembled_bp=0,
+        unassembled_verified_reads=4,
+        total_reads_attributed=4,
+        rpm_total_reads=1.0,
+        is_tier1_alert=True,
+        mode=RunMode.CLINICAL,
+    )
+    quar_t1 = TaxonSummaryCall(
+        sample_id="S_NTC",
+        taxid=543,
+        scientific_name="Quarantined Tier1",
+        rank="species",
+        kingdom_group=KingdomGroup.BACTERIA,
+        confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+        quarantine_status=QuarantineStatus.LIKELY_KITOME,
+        evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+        n_contigs=1,
+        total_assembled_bp=300,
+        total_reads_attributed=10,
+        rpm_total_reads=2.0,
+        is_tier1_alert=True,
+        mode=RunMode.CLINICAL,
+    )
+
+    for fn in (exp_is_tier1, html_is_tier1):
+        assert fn(fluc) is True
+        assert fn(crypto) is True
+        assert fn(ntc_trace) is True
+        assert fn(quar_t1) is False
+
+    out_dir = tmp_path / "t1_kpi6_out"
+    arts = run_report(
+        taxon_summary_paths=[
+            _write_json(
+                tmp_path / "S_FLUC.taxon.json",
+                [
+                    fluc.model_dump(mode="json"),
+                    crypto.model_dump(mode="json"),
+                    clonal.model_dump(mode="json"),
+                    kitome.model_dump(mode="json"),
+                    hop.model_dump(mode="json"),
+                    other_q.model_dump(mode="json"),
+                ],
+            ),
+            _write_json(
+                tmp_path / "S_NTC.taxon.json",
+                [ntc_trace.model_dump(mode="json"), quar_t1.model_dump(mode="json")],
+            ),
+        ],
+        out_dir=out_dir,
+    )
+
+    with (out_dir / "cohort_summary.tsv").open("r", encoding="utf-8") as fh:
+        cohort_rows = {r["sample_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+    assert cohort_rows["S_FLUC"]["n_tier1_alerts"] == "2"
+    assert cohort_rows["S_NTC"]["n_tier1_alerts"] == "1"
+
+    fluc_html = Path(arts["S_FLUC_html"]).read_text(encoding="utf-8")
+    assert "Tier-1 alerts: 2" in fluc_html
+    pd_fluc = _extract_pd_json(fluc_html, "pd-data")
+    by_tid = {c["tid"]: c for c in pd_fluc["calls"]}
+    assert by_tid[2955935]["tab"] == 0
+    assert by_tid[2955935].get("t1") is True
+    assert by_tid[5207]["tab"] == 1
+    assert "unasm" not in by_tid[5207]
+    assert by_tid[5207].get("t1") is True
+
+    cohort_html = Path(arts["cohort_report_html"]).read_text(encoding="utf-8")
+    assert "Tier-1 alerts: 3" in cohort_html
+    assert "Kitome: 2 | Clonal: 1 | Hop: 1 | Other: 1" in cohort_html
+    _node_check_inline_js(fluc_html, tmp_path, "fluc")
+    _node_check_inline_js(cohort_html, tmp_path, "cohort")
+
+
+def test_html_size_budget_with_5500_cryptococcus_contigs_and_massive_background_calls(
+    tmp_path: Path,
+) -> None:
+    """P1 #9: top-25/taxon featured cap & compact calls/qcalls keep all extreme sample HTMLs < 250 KB."""
+    from pathogen_disco.reporting.templates.html_builder import render_sample_html
+
+    # Sub-case A: Zymo_1_DNA scale (5,509 C. neoformans contigs)
+    sid_a = "Zymo_5509_Crypto"
+    calls_a = [
+        TaxonSummaryCall(
+            sample_id=sid_a,
+            taxid=5207,
+            scientific_name="Cryptococcus neoformans",
+            rank="species",
+            kingdom_group=KingdomGroup.FUNGI,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            n_contigs=5509,
+            total_assembled_bp=18_000_000,
+            total_reads_attributed=100_000,
+            rpm_total_reads=5000.0,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json")
+    ] + [
+        TaxonSummaryCall(
+            sample_id=sid_a,
+            taxid=10000 + i,
+            scientific_name=f"Bg_Taxon_{i}",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+            n_contigs=1,
+            total_assembled_bp=500,
+            total_reads_attributed=10,
+            rpm_total_reads=1.0,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json")
+        for i in range(59)
+    ] + [
+        TaxonSummaryCall(
+            sample_id=sid_a,
+            taxid=20000 + i,
+            scientific_name=f"Quar_Taxon_{i}",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+            quarantine_status=QuarantineStatus.LIKELY_KITOME,
+            evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+            n_contigs=1,
+            total_assembled_bp=400,
+            total_reads_attributed=5,
+            rpm_total_reads=0.5,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json")
+        for i in range(45)
+    ]
+    contigs_a = [
+        ContigDecisionRecord(
+            sample_id=sid_a,
+            contig_id=f"{sid_a}__c_{i}",
+            contig_len_bp=1000 + (i % 500),
+            mapped_reads=10 + i,
+            rpm_total_reads=20.0,
+            final_taxid=5207,
+            final_name="Cryptococcus neoformans",
+            final_rank="species",
+            final_kingdom_group=KingdomGroup.FUNGI,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            support_fraction=0.95,
+            cdd_domains=[f"pfam{1000 + (i % 30)}|Dom_{i % 30}: Fungal domain"],
+        ).model_dump(mode="json")
+        for i in range(5509)
+    ]
+    arts_a = run_report(
+        taxon_summary_paths=[_write_json(tmp_path / f"{sid_a}.tax.json", calls_a)],
+        contig_decision_paths=[_write_json(tmp_path / f"{sid_a}.ctg.json", contigs_a)],
+        out_dir=tmp_path / "out_a",
+    )
+    html_a = Path(arts_a[f"{sid_a}_html"]).read_text(encoding="utf-8")
+    assert len(html_a.encode("utf-8")) < 250_000
+    pd_a = _extract_pd_json(html_a, "pd-data")
+    assert len(pd_a["contigs"]["T:5207|C"]) == 25
+    _node_check_inline_js(html_a, tmp_path, "zymo_5509")
+
+    # Sub-case B: Blank_1_RNA / ICU068_1_RNA scale (2,400 clean calls + 1,600 qcalls)
+    sid_b = "Blank_Massive_Calls"
+    prio_calls_b = [
+        TaxonSummaryCall(
+            sample_id=sid_b,
+            taxid=2955935,
+            scientific_name="Gammainfluenzavirus influenzae",
+            rank="species",
+            kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            n_contigs=12,
+            total_assembled_bp=13_000,
+            total_reads_attributed=3_000,
+            rpm_total_reads=150.0,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json"),
+        TaxonSummaryCall(
+            sample_id=sid_b,
+            taxid=1313,
+            scientific_name="Streptococcus pneumoniae",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            n_contigs=15,
+            total_assembled_bp=20_000,
+            total_reads_attributed=2_000,
+            rpm_total_reads=100.0,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json"),
+    ] + [
+        TaxonSummaryCall(
+            sample_id=sid_b,
+            taxid=11000 + i,
+            scientific_name=f"Priority_Virus_{i}",
+            rank="species",
+            kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.MODERATE_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_NR_ONLY,
+            n_contigs=1,
+            total_assembled_bp=1000,
+            total_reads_attributed=50,
+            rpm_total_reads=5.0,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json")
+        for i in range(3)
+    ]
+    read_only_calls_b = [
+        TaxonSummaryCall(
+            sample_id=sid_b,
+            taxid=30000 + i,
+            scientific_name=f"ReadOnly_Bact_{i}",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+            assembly_status="unassembled_read_rescue",
+            n_contigs=0,
+            total_assembled_bp=0,
+            unassembled_verified_reads=2,
+            total_reads_attributed=2,
+            rpm_total_reads=0.5,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json")
+        for i in range(1600)
+    ]
+    bg_calls_b = [
+        TaxonSummaryCall(
+            sample_id=sid_b,
+            taxid=40000 + i,
+            scientific_name=f"Bg_Call_{i}",
+            rank="species",
+            kingdom_group=KingdomGroup.OTHER_EUK,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+            n_contigs=1,
+            total_assembled_bp=400,
+            total_reads_attributed=5,
+            rpm_total_reads=0.2,
+            mode=RunMode.CLINICAL,
+        ).model_dump(mode="json")
+        for i in range(795)
+    ]
+    qcalls_b = (
+        [
+            TaxonSummaryCall(
+                sample_id=sid_b,
+                taxid=50000 + i,
+                scientific_name=f"Likely_Kit_{i}",
+                rank="species",
+                kingdom_group=KingdomGroup.BACTERIA,
+                confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+                quarantine_status=QuarantineStatus.LIKELY_KITOME,
+                evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+                assembly_status="unassembled_read_rescue",
+                n_contigs=0,
+                total_assembled_bp=0,
+                total_reads_attributed=4,
+                rpm_total_reads=1.0,
+                mode=RunMode.CLINICAL,
+            ).model_dump(mode="json")
+            for i in range(1100)
+        ]
+        + [
+            TaxonSummaryCall(
+                sample_id=sid_b,
+                taxid=60000 + i,
+                scientific_name=f"Poss_Kit_{i}",
+                rank="species",
+                kingdom_group=KingdomGroup.BACTERIA,
+                confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+                quarantine_status=QuarantineStatus.POSSIBLE_KITOME,
+                evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+                n_contigs=1,
+                total_assembled_bp=500,
+                total_reads_attributed=10,
+                rpm_total_reads=2.0,
+                mode=RunMode.CLINICAL,
+            ).model_dump(mode="json")
+            for i in range(300)
+        ]
+        + [
+            TaxonSummaryCall(
+                sample_id=sid_b,
+                taxid=70001,
+                scientific_name="Hopped_Critical",
+                rank="species",
+                kingdom_group=KingdomGroup.VIRUSES,
+                confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+                quarantine_status=QuarantineStatus.INDEX_HOP_SUSPECT,
+                evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+                n_contigs=1,
+                total_assembled_bp=800,
+                total_reads_attributed=25,
+                rpm_total_reads=5.0,
+                donor_sample_id="Donor_1",
+                mode=RunMode.CLINICAL,
+            ).model_dump(mode="json")
+        ]
+        + [
+            TaxonSummaryCall(
+                sample_id=sid_b,
+                taxid=80000 + i,
+                scientific_name=f"Contam_{i}",
+                rank="species",
+                kingdom_group=KingdomGroup.UNCLASSIFIED,
+                confidence_tier=ConfidenceTier.FLAGGED_ARTIFACT_OR_BACKGROUND,
+                quarantine_status=QuarantineStatus.DB_CONTAMINANT_OR_REPEAT,
+                evidence_basis=EvidenceBasis.CONTIG_NT_ONLY,
+                n_contigs=1,
+                total_assembled_bp=300,
+                total_reads_attributed=5,
+                rpm_total_reads=0.1,
+                mode=RunMode.CLINICAL,
+            ).model_dump(mode="json")
+            for i in range(199)
+        ]
+    )
+    viral_contigs_b = [
+        ContigDecisionRecord(
+            sample_id=sid_b,
+            contig_id=f"{sid_b}__v_{i}",
+            contig_len_bp=1000,
+            mapped_reads=200 + i,
+            rpm_total_reads=10.0,
+            final_taxid=2955935,
+            final_name="Gammainfluenzavirus influenzae",
+            final_rank="species",
+            final_kingdom_group=KingdomGroup.VIRUSES,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            support_fraction=0.95,
+        ).model_dump(mode="json")
+        for i in range(12)
+    ]
+    arts_b = run_report(
+        taxon_summary_paths=[
+            _write_json(
+                tmp_path / f"{sid_b}.tax.json",
+                prio_calls_b + read_only_calls_b + bg_calls_b + qcalls_b,
+            )
+        ],
+        contig_decision_paths=[_write_json(tmp_path / f"{sid_b}.ctg.json", viral_contigs_b)],
+        out_dir=tmp_path / "out_b",
+    )
+    html_b = Path(arts_b[f"{sid_b}_html"]).read_text(encoding="utf-8")
+    assert len(html_b.encode("utf-8")) < 250_000
+    assert '<div class="pd-kpi-val">1600</div>' in html_b
+    pd_b = _extract_pd_json(html_b, "pd-data")
+    clean_tids_b = {c.get("tid") for c in pd_b["calls"]}
+    for prio_tid in (2955935, 1313, 11000, 11001, 11002):
+        assert prio_tid in clean_tids_b
+    quar_tids_b = {c.get("tid") for c in pd_b["qcalls"]}
+    assert 70001 in quar_tids_b
+    assert len(pd_b["contigs"]["T:2955935|C"]) == 12
+    _node_check_inline_js(html_b, tmp_path, "massive_calls")
+
+    # Sub-case C: direct render_sample_html invocation with 5,500 priority contigs
+    direct_html = render_sample_html(
+        sample_id="Direct_5500",
+        status="COMPLETED",
+        n_contigs=5500,
+        clean_calls=[TaxonSummaryCall.model_validate(calls_a[0])],
+        quarantined_calls=[],
+        featured_contigs=[ContigDecisionRecord.model_validate(c) for c in contigs_a[:5500]],
+        contig_calls_parquet="consensus/Direct_5500.contig_calls.parquet",
+        qc=QCStatus(sample_id="Direct_5500"),
+        ctx=None,
+        provenance=ProvenanceBundle(
+            manifest_sha256="a" * 64,
+            mode=RunMode.CLINICAL,
+            input_type=InputType.DNA,
+            created_utc="2026-12-03T00:00:00Z",
+        ),
+    )
+    assert len(direct_html.encode("utf-8")) < 250_000
+    _node_check_inline_js(direct_html, tmp_path, "direct_5500")
+
+
+def test_mixed_assembly_status_tab1_routing_vs_unassembled_tab2(tmp_path: Path) -> None:
+    """Assembled CONFIRMED/PROBABLE pathogens with assembly_status='mixed' route to Tab 1 without unasm=True."""
+    sid = "S_MIXED_ROUTING"
+    calls = [
+        # 1. Assembled CONFIRMED_PATHOGEN with unassembled reads -> assembly_status="mixed" -> Tab 1, no unasm
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=5207,
+            scientific_name="Cryptococcus neoformans",
+            rank="species",
+            kingdom_group=KingdomGroup.FUNGI,
+            confidence_tier=ConfidenceTier.HIGH_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            assembly_status="mixed",
+            n_contigs=5509,
+            total_assembled_bp=4_381_297,
+            unassembled_verified_reads=120,
+            total_reads_attributed=50_000,
+            rpm_total_reads=2500.0,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+        # 2. Assembled PROBABLE_PATHOGEN with unassembled reads -> assembly_status="mixed" -> Tab 1, no unasm
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=1639,
+            scientific_name="Listeria monocytogenes",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.MODERATE_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.CONTIG_MULTI_MODALITY,
+            assembly_status="mixed",
+            n_contigs=3,
+            total_assembled_bp=1_979_743,
+            unassembled_verified_reads=45,
+            total_reads_attributed=12_000,
+            rpm_total_reads=600.0,
+            is_tier1_alert=False,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+        # 3. True unassembled Tier-1 trace alert -> Tab 2, unasm=True
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=1392,
+            scientific_name="Bacillus anthracis",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+            assembly_status="unassembled_read_rescue",
+            n_contigs=0,
+            total_assembled_bp=0,
+            unassembled_verified_reads=6,
+            total_reads_attributed=6,
+            rpm_total_reads=1.5,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+        # 4. Edge case: assembly_status="mixed" with n_contigs=0 & READ_ONLY_VERIFIED (PROBABLE_UNASSEMBLED) -> Tab 2, unasm=True
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=632,
+            scientific_name="Yersinia pestis",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.MODERATE_CONFIDENCE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+            assembly_status="mixed",
+            n_contigs=0,
+            total_assembled_bp=0,
+            unassembled_verified_reads=18,
+            total_reads_attributed=18,
+            rpm_total_reads=4.5,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+        # 5. Edge case: assembly_status="mixed" with n_contigs=2 & READ_ONLY_VERIFIED -> Tab 2, unasm=True
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=28450,
+            scientific_name="Burkholderia pseudomallei",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.READ_ONLY_VERIFIED,
+            assembly_status="mixed",
+            n_contigs=2,
+            total_assembled_bp=600,
+            unassembled_verified_reads=10,
+            total_reads_attributed=15,
+            rpm_total_reads=3.5,
+            is_tier1_alert=True,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+        # 6. Edge case: assembly_status="mixed" with n_contigs=1 & READ_ONLY_KMER (call_tier="LOW_CONFIDENCE_READ_CANDIDATE") -> Tab 2, unasm=True
+        TaxonSummaryCall(
+            sample_id=sid,
+            taxid=487,
+            scientific_name="Neisseria meningitidis",
+            rank="species",
+            kingdom_group=KingdomGroup.BACTERIA,
+            confidence_tier=ConfidenceTier.LOW_CONFIDENCE_CANDIDATE,
+            quarantine_status=QuarantineStatus.CLEAN,
+            evidence_basis=EvidenceBasis.READ_ONLY_KMER,
+            assembly_status="mixed",
+            n_contigs=1,
+            total_assembled_bp=400,
+            unassembled_verified_reads=12,
+            total_reads_attributed=20,
+            rpm_total_reads=4.0,
+            is_curated_pathogen=True,
+            mode=RunMode.CLINICAL,
+            specimen_class=SpecimenClass.NON_STERILE,
+        ).model_dump(mode="json"),
+    ]
+    arts = run_report(
+        taxon_summary_paths=[_write_json(tmp_path / f"{sid}.tax.json", calls)],
+        out_dir=tmp_path / "out_mixed",
+    )
+    html_text = Path(arts[f"{sid}_html"]).read_text(encoding="utf-8")
+    pd_data = _extract_pd_json(html_text, "pd-data")
+    by_tid = {c["tid"]: c for c in pd_data["calls"]}
+
+    # Assembled mixed pathogens stay in Tab 1 without unasm=True
+    for asm_tid in (5207, 1639):
+        assert by_tid[asm_tid]["tab"] == 1
+        assert not by_tid[asm_tid].get("unasm")
+
+    # Unassembled/trace calls remain in Tab 2 with unasm=True
+    for unasm_tid in (1392, 632, 28450, 487):
+        assert by_tid[unasm_tid]["tab"] == 2
+        assert by_tid[unasm_tid].get("unasm") is True
+
+    _node_check_inline_js(html_text, tmp_path, "mixed_routing")

@@ -851,3 +851,370 @@ def test_batch_qc_bom_manifest_and_ani_matrix(tmp_path: Path) -> None:
 
     lookup = _load_ani_matrix(bom_ani)
     assert lookup[(11072, "Donor", "Victim")] == pytest.approx(99.9)
+
+
+def test_batch_qc_non_sterile_assembly_rescue_without_kitome_leak(tmp_path: Path) -> None:
+    """P1 #10: non_sterile POSSIBLE_KITOME rescues only on strong assembly (>=20x NTC); LIKELY_KITOME & sterile never rescue."""
+    ntc_tax = write_json(
+        tmp_path / "Blank_1.taxon.json",
+        [
+            make_taxon_summary_call(
+                "Blank_1",
+                taxid=1313,
+                scientific_name="Streptococcus pneumoniae",
+                rpm_total_reads=4.26,
+                total_assembled_bp=0,
+                n_contigs=0,
+                total_reads_attributed=10,
+            ),
+            make_taxon_summary_call(
+                "Blank_1",
+                taxid=1282,
+                scientific_name="Staphylococcus epidermidis",
+                rpm_total_reads=353.95,
+                total_assembled_bp=363,
+                n_contigs=1,
+                total_reads_attributed=80,
+            ),
+            make_taxon_summary_call(
+                "Blank_1",
+                taxid=52022,
+                scientific_name="Allomeiothermus",
+                rpm_total_reads=15474.0,
+                total_assembled_bp=1_180_000,
+                n_contigs=50,
+                total_reads_attributed=20_000,
+            ),
+            make_taxon_summary_call(
+                "Blank_1",
+                taxid=28449,
+                scientific_name="Neisseria subflava",
+                rpm_total_reads=12.15,
+                total_assembled_bp=0,
+                n_contigs=0,
+                total_reads_attributed=25,
+            ),
+            make_taxon_summary_call(
+                "Blank_1",
+                taxid=1747,
+                scientific_name="Cutibacterium acnes",
+                rpm_total_reads=10.0,
+                total_assembled_bp=300,
+                n_contigs=1,
+                total_reads_attributed=30,
+            ),
+        ],
+    )
+    ns_tax = write_json(
+        tmp_path / "ICU_NS.taxon.json",
+        [
+            make_taxon_summary_call(
+                "ICU_NS",
+                taxid=1313,
+                scientific_name="Streptococcus pneumoniae",
+                confidence_tier="high_confidence",
+                rpm_total_reads=28.97,
+                total_assembled_bp=17_412,
+                n_contigs=19,
+                total_reads_attributed=1_023,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            make_taxon_summary_call(
+                "ICU_NS",
+                taxid=1282,
+                scientific_name="Staphylococcus epidermidis",
+                confidence_tier="high_confidence",
+                rpm_total_reads=1327.31,
+                total_assembled_bp=865_145,
+                n_contigs=1_403,
+                total_reads_attributed=49_835,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            # Fails 20 * max(300, 250) = 6000 bp threshold -> stays POSSIBLE_KITOME
+            make_taxon_summary_call(
+                "ICU_NS",
+                taxid=1747,
+                scientific_name="Cutibacterium acnes",
+                confidence_tier="high_confidence",
+                rpm_total_reads=40.0,
+                total_assembled_bp=5_000,
+                n_contigs=3,
+                total_reads_attributed=1_000,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            # LIKELY_KITOME (r_ntc=0.87) with strong assembly -> NEVER rescued
+            make_taxon_summary_call(
+                "ICU_NS",
+                taxid=28449,
+                scientific_name="Neisseria subflava",
+                confidence_tier="high_confidence",
+                rpm_total_reads=10.57,
+                total_assembled_bp=14_118,
+                n_contigs=5,
+                total_reads_attributed=1_121,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            # LIKELY_KITOME (r_ntc=0.9) -> NEVER rescued
+            make_taxon_summary_call(
+                "ICU_NS",
+                taxid=52022,
+                scientific_name="Allomeiothermus",
+                confidence_tier="high_confidence",
+                rpm_total_reads=13_926.6,
+                total_assembled_bp=50_000,
+                n_contigs=10,
+                total_reads_attributed=5_000,
+                extra={"specimen_class": "non_sterile"},
+            ),
+        ],
+    )
+    ns_low_tax = write_json(
+        tmp_path / "ICU_NS_LOW.taxon.json",
+        [
+            # Fails min_bp (<5000)
+            make_taxon_summary_call(
+                "ICU_NS_LOW",
+                taxid=1313,
+                scientific_name="Streptococcus pneumoniae",
+                confidence_tier="high_confidence",
+                rpm_total_reads=25.0,
+                total_assembled_bp=4_500,
+                n_contigs=5,
+                total_reads_attributed=1_200,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            # Fails min_contigs (<3)
+            make_taxon_summary_call(
+                "ICU_NS_LOW",
+                taxid=28449,
+                scientific_name="Neisseria subflava",
+                confidence_tier="high_confidence",
+                rpm_total_reads=60.0,
+                total_assembled_bp=8_000,
+                n_contigs=2,
+                total_reads_attributed=1_500,
+                extra={"specimen_class": "non_sterile"},
+            ),
+            # Fails min_reads (<1000)
+            make_taxon_summary_call(
+                "ICU_NS_LOW",
+                taxid=1747,
+                scientific_name="Cutibacterium acnes",
+                confidence_tier="high_confidence",
+                rpm_total_reads=40.0,
+                total_assembled_bp=8_000,
+                n_contigs=5,
+                total_reads_attributed=900,
+                extra={"specimen_class": "non_sterile"},
+            ),
+        ],
+    )
+    sterile_tax = write_json(
+        tmp_path / "ICU_STERILE.taxon.json",
+        [
+            make_taxon_summary_call(
+                "ICU_STERILE",
+                taxid=1313,
+                scientific_name="Streptococcus pneumoniae",
+                confidence_tier="high_confidence",
+                rpm_total_reads=28.97,
+                total_assembled_bp=17_412,
+                n_contigs=19,
+                total_reads_attributed=1_023,
+                extra={"specimen_class": "sterile"},
+            ),
+        ],
+    )
+    qc_paths = [
+        write_json(tmp_path / f"{sid}.qc.json", make_qc_status(sid))
+        for sid in ("Blank_1", "ICU_NS", "ICU_NS_LOW", "ICU_STERILE")
+    ]
+    ctx_paths = [
+        write_json(
+            tmp_path / "Blank_1.ctx.json",
+            make_sample_context("Blank_1", is_negative_control=True, specimen_class="non_sterile"),
+        ),
+        write_json(
+            tmp_path / "ICU_NS.ctx.json",
+            make_sample_context("ICU_NS", specimen_class="non_sterile"),
+        ),
+        write_json(
+            tmp_path / "ICU_NS_LOW.ctx.json",
+            make_sample_context("ICU_NS_LOW", specimen_class="non_sterile"),
+        ),
+        write_json(
+            tmp_path / "ICU_STERILE.ctx.json",
+            make_sample_context("ICU_STERILE", specimen_class="sterile"),
+        ),
+    ]
+    manifest = write_batch_manifest_tsv(
+        tmp_path / "bm_ns_rescue.tsv",
+        [
+            {"sample_id": "Blank_1", "is_negative_control": True, "specimen_class": "non_sterile"},
+            {"sample_id": "ICU_NS", "is_negative_control": False, "specimen_class": "non_sterile"},
+            {
+                "sample_id": "ICU_NS_LOW",
+                "is_negative_control": False,
+                "specimen_class": "non_sterile",
+            },
+            {
+                "sample_id": "ICU_STERILE",
+                "is_negative_control": False,
+                "specimen_class": "sterile",
+            },
+        ],
+    )
+    calls, _, _ = run_batch_qc(
+        batch_id="B_NS_RESCUE",
+        mode=RunMode.CLINICAL,
+        taxon_summary_paths=[ntc_tax, ns_tax, ns_low_tax, sterile_tax],
+        qc_status_paths=qc_paths,
+        sample_context_paths=ctx_paths,
+        batch_manifest_path=manifest,
+    )
+    ns_calls = {c.taxid: c for c in calls if c.sample_id == "ICU_NS"}
+    assert ns_calls[1313].quarantine_status == QuarantineStatus.CLEAN
+    assert ns_calls[1313].confidence_tier == ConfidenceTier.HIGH_CONFIDENCE
+    assert "ntc_trace_rescued_by_assembly" in ns_calls[1313].warnings
+    assert any(
+        t.startswith("R_NTC_POSSIBLE_KITOME_RESCUED_BY_ASSEMBLY:")
+        for t in ns_calls[1313].decision_trace
+    )
+
+    assert ns_calls[1282].quarantine_status == QuarantineStatus.CLEAN
+    assert ns_calls[1282].confidence_tier == ConfidenceTier.HIGH_CONFIDENCE
+    assert "ntc_trace_rescued_by_assembly" in ns_calls[1282].warnings
+
+    assert ns_calls[1747].quarantine_status == QuarantineStatus.POSSIBLE_KITOME
+    assert ns_calls[28449].quarantine_status == QuarantineStatus.LIKELY_KITOME
+    assert ns_calls[52022].quarantine_status == QuarantineStatus.LIKELY_KITOME
+
+    ns_low_calls = {c.taxid: c for c in calls if c.sample_id == "ICU_NS_LOW"}
+    assert ns_low_calls[1313].quarantine_status == QuarantineStatus.POSSIBLE_KITOME
+    assert ns_low_calls[28449].quarantine_status == QuarantineStatus.POSSIBLE_KITOME
+    assert ns_low_calls[1747].quarantine_status == QuarantineStatus.POSSIBLE_KITOME
+
+    sterile_calls = {c.taxid: c for c in calls if c.sample_id == "ICU_STERILE"}
+    assert sterile_calls[1313].quarantine_status == QuarantineStatus.POSSIBLE_KITOME
+    assert sterile_calls[1313].confidence_tier == ConfidenceTier.LOW_CONFIDENCE_CANDIDATE
+
+
+def test_batch_qc_shared_arm_unassembled_hop_without_ani_vs_udi_clean(tmp_path: Path) -> None:
+    """P1 #10: shared-arm unassembled victim (ani_pct is None) <= 0.05 is INDEX_HOP_SUSPECT; UDI stays CLEAN."""
+    tax_paths = [
+        write_json(
+            tmp_path / "Donor.taxon.json",
+            [
+                make_taxon_summary_call(
+                    "Donor",
+                    taxid=12133,
+                    scientific_name="Nipah",
+                    kingdom_group="viruses",
+                    total_reads_attributed=100_000,
+                    rpm_total_reads=5000.0,
+                )
+            ],
+        ),
+        write_json(
+            tmp_path / "Victim_Comb_Unasm.taxon.json",
+            [
+                make_taxon_summary_call(
+                    "Victim_Comb_Unasm",
+                    taxid=12133,
+                    scientific_name="Nipah",
+                    kingdom_group="viruses",
+                    n_contigs=0,
+                    total_assembled_bp=0,
+                    assembly_status="unassembled_read_rescue",
+                    evidence_basis="read_only_verified",
+                    total_reads_attributed=3_500,
+                    rpm_total_reads=350.0,
+                )
+            ],
+        ),
+        write_json(
+            tmp_path / "Outbreak_UDI_Unasm.taxon.json",
+            [
+                make_taxon_summary_call(
+                    "Outbreak_UDI_Unasm",
+                    taxid=12133,
+                    scientific_name="Nipah",
+                    kingdom_group="viruses",
+                    n_contigs=0,
+                    total_assembled_bp=0,
+                    assembly_status="unassembled_read_rescue",
+                    evidence_basis="read_only_verified",
+                    total_reads_attributed=1_500,
+                    rpm_total_reads=150.0,
+                )
+            ],
+        ),
+        write_json(
+            tmp_path / "Victim_Comb_Over_Ceiling.taxon.json",
+            [
+                make_taxon_summary_call(
+                    "Victim_Comb_Over_Ceiling",
+                    taxid=12133,
+                    scientific_name="Nipah",
+                    kingdom_group="viruses",
+                    n_contigs=0,
+                    total_assembled_bp=0,
+                    assembly_status="unassembled_read_rescue",
+                    evidence_basis="read_only_verified",
+                    total_reads_attributed=6_000,
+                    rpm_total_reads=600.0,
+                )
+            ],
+        ),
+    ]
+    qc_paths = [
+        write_json(tmp_path / f"{sid}.qc.json", make_qc_status(sid))
+        for sid in (
+            "Donor",
+            "Victim_Comb_Unasm",
+            "Outbreak_UDI_Unasm",
+            "Victim_Comb_Over_Ceiling",
+        )
+    ]
+    manifest = write_batch_manifest_tsv(
+        tmp_path / "bm_unasm_hop.tsv",
+        [
+            {"sample_id": "Donor", "flowcell_lane": "L001", "i7_index": "AAAA", "i5_index": "TTTT"},
+            {
+                "sample_id": "Victim_Comb_Unasm",
+                "flowcell_lane": "L001",
+                "i7_index": "AAAA",
+                "i5_index": "DDDD",
+            },
+            {
+                "sample_id": "Outbreak_UDI_Unasm",
+                "flowcell_lane": "L001",
+                "i7_index": "EEEE",
+                "i5_index": "FFFF",
+            },
+            {
+                "sample_id": "Victim_Comb_Over_Ceiling",
+                "flowcell_lane": "L001",
+                "i7_index": "AAAA",
+                "i5_index": "GGGG",
+            },
+        ],
+    )
+    calls, _, _ = run_batch_qc(
+        batch_id="B_UNASM_HOP",
+        mode=RunMode.CLINICAL,
+        taxon_summary_paths=tax_paths,
+        qc_status_paths=qc_paths,
+        batch_manifest_path=manifest,
+        ani_matrix_path=None,
+    )
+    by_sid = {c.sample_id: c for c in calls}
+    vic = by_sid["Victim_Comb_Unasm"]
+    assert vic.quarantine_status == QuarantineStatus.INDEX_HOP_SUSPECT
+    assert vic.donor_sample_id == "Donor"
+    assert "shared_index_arm_with_donor:Donor" in vic.warnings
+    assert "unassembled_shared_arm_hop" in vic.warnings
+    assert any("ani=NA" in t for t in vic.decision_trace)
+
+    assert by_sid["Outbreak_UDI_Unasm"].quarantine_status == QuarantineStatus.CLEAN
+    assert by_sid["Victim_Comb_Over_Ceiling"].quarantine_status == QuarantineStatus.CLEAN

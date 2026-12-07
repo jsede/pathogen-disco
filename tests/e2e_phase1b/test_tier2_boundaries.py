@@ -183,7 +183,7 @@ def test_t2_fa1_05_wildlife_mode_skips_hprc_depletion_tasks(tmp_path: Path) -> N
 
 
 def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
-    """T2-FA2-01: Gadi queue routing routes <=250.GB to normalbw and >250.GB to hugemem."""
+    """T2-FA2-01: Gadi routes <=250.GB to normalbw, OOM >250.GB to hugemem, non-OOM 255 keeps normalbw, and RRNA_DEPLETE_RIBODETECTOR defaults to normalbw via gadi_queue_rrna (CLI opt-in to normalsr)."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     params = cfg.get("params", {})
     thresh_gb = parse_nf_memory_gb(params.get("gadi_highmem_thresh"))
@@ -191,6 +191,7 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
         f"Expected gadi_highmem_thresh == 250.GB, got {params.get('gadi_highmem_thresh')!r}"
     )
     assert params.get("gadi_queue_standard") == "normalbw"
+    assert params.get("gadi_queue_rrna") == "normalbw"
 
     process_cfg = cfg.get("process", {})
     diamond_mem_raw = (process_cfg.get("withLabel:process_diamond_chunk") or {}).get("memory")
@@ -198,15 +199,29 @@ def test_t2_fa2_01_gadi_highmem_queue_routing_boundary(tmp_path: Path) -> None:
     assert diamond_mem is not None and abs(diamond_mem - 128.0) < 1e-3 and diamond_mem <= 250.0, (
         f"Expected process_diamond_chunk attempt-1 memory == 128.GB (<= 250.GB), got {diamond_mem} from {diamond_mem_raw!r}"
     )
-    diamond_retry_mem = evaluate_nf_memory_gb(diamond_mem_raw, params=params, attempt=2)
-    assert diamond_retry_mem is not None and diamond_retry_mem > 250.0, (
-        f"Expected process_diamond_chunk retry scaling to cross 250.GB, got {diamond_retry_mem}"
+    diamond_oom_mem = evaluate_nf_memory_gb(
+        diamond_mem_raw, params=params, attempt=2, exit_status=137, prev_mem_gb=128.0
+    )
+    assert diamond_oom_mem is not None and diamond_oom_mem > 250.0, (
+        f"Expected process_diamond_chunk OOM (137) retry scaling to cross 250.GB, got {diamond_oom_mem}"
+    )
+    diamond_255_mem = evaluate_nf_memory_gb(
+        diamond_mem_raw, params=params, attempt=2, exit_status=255, prev_mem_gb=128.0
+    )
+    assert diamond_255_mem is not None and abs(diamond_255_mem - 128.0) < 1e-3 and diamond_255_mem <= 250.0, (
+        f"Expected process_diamond_chunk exit 255 retry to stay at 128.GB (normalbw), got {diamond_255_mem}"
     )
 
     queue_expr = str(process_cfg.get("queue") or "")
     assert "gadi_highmem_thresh" in queue_expr or "250" in queue_expr
     assert "gadi_queue_highmem" in queue_expr or "hugemem" in queue_expr
     assert "gadi_queue_standard" in queue_expr or "normalbw" in queue_expr
+
+    rrna_cfg = process_cfg.get("withName:RRNA_DEPLETE_RIBODETECTOR") or {}
+    rrna_queue_expr = str(rrna_cfg.get("queue") or "")
+    assert "gadi_queue_rrna" in rrna_queue_expr or "normalsr" in rrna_queue_expr, (
+        f"Expected RRNA_DEPLETE_RIBODETECTOR queue to use params.gadi_queue_rrna, got {rrna_queue_expr!r}"
+    )
 
 
 def test_t2_fa2_02_gadi_stage_core_nt_to_jobfs_toggle(tmp_path: Path) -> None:
@@ -305,22 +320,118 @@ def test_t2_fa2_02_gadi_stage_core_nt_to_jobfs_toggle(tmp_path: Path) -> None:
 
 
 def test_t2_fa2_03_gadi_retry_exit_codes_and_bounded_max_retries(tmp_path: Path) -> None:
-    """T2-FA2-03: Gadi errorStrategy retries transient PBS/OOM exit codes with bounded maxRetries."""
+    """T2-FA2-03: Gadi errorStrategy retries transient PBS/OOM/Singularity exit codes (maxRetries=3) with OOM-only RAM/time scaling."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     proc = cfg.get("process", {})
     max_retries = proc.get("maxRetries")
-    assert isinstance(max_retries, int) and 1 <= max_retries <= 3, (
-        f"Expected bounded maxRetries in [1, 3], got {max_retries!r}"
-    )
+    assert max_retries == 3, f"Expected maxRetries == 3, got {max_retries!r}"
 
     err_strategy = str(proc.get("errorStrategy") or "")
     assert "retry" in err_strategy and "finish" in err_strategy, (
         f"Expected retry/finish errorStrategy in resolved Gadi config, got {err_strategy!r}"
     )
-    for code in ("137", "140", "143", "265", "271"):
+    for code in ("125", "137", "140", "143", "255", "265", "271"):
         assert re.search(rf"\b{code}\b", err_strategy), (
             f"Resolved Gadi errorStrategy missing transient exit code {code}: {err_strategy!r}"
         )
+
+    # Live Nextflow runtime retry probe:
+    # - 255 retries without scaling memory/time
+    # - 143 (PBS walltime SIGTERM) scales time ONLY without scaling memory
+    # - 137 scales memory/time
+    # - 137 -> 255 retains scaled memory/time across non-OOM 255
+    rt_dir = tmp_path / "retry_probe"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    probe_nf = rt_dir / "probe_retry.nf"
+    probe_nf.write_text(
+        (
+            "nextflow.enable.dsl = 2\n"
+            "process P_RETRY_255 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R255:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 255; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_143 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R143:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 143; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_137 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"R137:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 137; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "process P_RETRY_137_255 {\n"
+            "    script:\n"
+            "    \"\"\"\n"
+            "    echo \"RMIX:${task.attempt}:${task.memory.toGiga()}:${task.time.toMinutes()}\" >> ${rt_dir}/retry.log\n"
+            "    if [ ${task.attempt} -eq 1 ]; then exit 137; fi\n"
+            "    if [ ${task.attempt} -eq 2 ]; then exit 255; fi\n"
+            "    \"\"\"\n"
+            "}\n"
+            "workflow {\n"
+            "    P_RETRY_255()\n"
+            "    P_RETRY_143()\n"
+            "    P_RETRY_137()\n"
+            "    P_RETRY_137_255()\n"
+            "}\n"
+        ).replace("${rt_dir}", str(rt_dir)),
+        encoding="utf-8",
+    )
+    local_override = rt_dir / "local.config"
+    local_override.write_text(
+        (
+            "process.executor = 'local'\n"
+            "executor.cpus = 8\n"
+            "executor.memory = 64.GB\n"
+            "process.beforeScript = ''\n"
+            "process.scratch = null\n"
+            "process.resourceLimits = [ cpus: 8, memory: 64.GB, time: 24.h ]\n"
+            "singularity.enabled = false\n"
+        ),
+        encoding="utf-8",
+    )
+    nf_proc = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "-w",
+            str(rt_dir / "work"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_proc.returncode == 0, f"Live retry probe failed:\n{nf_proc.stdout}\n{nf_proc.stderr}"
+    log_lines = (rt_dir / "retry.log").read_text(encoding="utf-8").splitlines()
+    by_key = {f"{ln.split(':')[0]}:{ln.split(':')[1]}": (int(ln.split(':')[2]), int(ln.split(':')[3])) for ln in log_lines}
+    assert by_key["R255:1"] == (4, 60)
+    assert by_key["R255:2"] == (4, 60), f"255 must not scale RAM/time: {by_key}"
+    assert by_key["R143:1"] == (4, 60)
+    assert by_key["R143:2"] == (4, 120), f"143 must scale time ONLY (not RAM): {by_key}"
+    assert by_key["R137:1"] == (4, 60)
+    assert by_key["R137:2"] == (8, 120), f"137 must scale RAM/time: {by_key}"
+    assert by_key["RMIX:1"] == (4, 60)
+    assert by_key["RMIX:2"] == (8, 120)
+    assert by_key["RMIX:3"] == (8, 120), f"137 -> 255 must retain scaled RAM/time: {by_key}"
 
 
 def test_t2_fa2_04_gadi_cli_override_gadi_project(tmp_path: Path) -> None:
@@ -398,18 +509,151 @@ def test_t2_fa2_04_gadi_cli_override_gadi_project(tmp_path: Path) -> None:
 
 
 def test_t2_fa2_05_gadi_singularity_binds_cover_all_storage_roots(tmp_path: Path) -> None:
-    """T2-FA2-05: Gadi Singularity binds cover all 5 storage roots and $PBS_JOBFS."""
+    """T2-FA2-05: Gadi Singularity excludes bk56, drops /g/data/xb25 from global runOptions, and scopes -B /g/data/xb25 strictly to the 9 xb25 processes."""
     cfg = run_nextflow_config_json(profile="gadi", tmp_path=tmp_path)
     run_opts = str(cfg.get("singularity", {}).get("runOptions") or "")
     gadi_text = (REPO_ROOT / "conf" / "profiles" / "gadi.config").read_text(encoding="utf-8")
-    combined = f"{run_opts}\n{gadi_text}"
-    for root in ("/scratch/on47", "/g/data/on47", "/g/data/xb25", "/scratch/bk56", "/g/data/bk56", "PBS_JOBFS"):
-        assert root in combined, f"Singularity bind configuration missing '{root}'"
+
+    assert "bk56" not in run_opts and "bk56" not in gadi_text, "Dead bk56 project must be removed"
+    assert "/g/data/xb25" not in run_opts, (
+        f"/g/data/xb25 must be scoped per-process, not in global singularity.runOptions: {run_opts!r}"
+    )
+    for root in ("/scratch/on47", "/g/data/on47", "PBS_JOBFS"):
+        assert root in run_opts, f"Global singularity.runOptions missing '{root}': {run_opts!r}"
     assert "PBS_JOBFS" in str(cfg.get("singularity", {}).get("envWhitelist") or "")
+
+    xb25_procs = (
+        "PREFLIGHT",
+        "HPRC_DEPLETE",
+        "METACOXI_PROFILE",
+        "QC_SEX_AND_HOST_SUMMARY",
+        "UNASSEMBLED_KMER",
+        "UNASSEMBLED_VERIFY",
+        "BLASTN_CORE_NT",
+        "DIAMOND_BLASTP_NR",
+        "DIAMOND_BLASTX_NR",
+    )
+    non_xb25_procs = (
+        "HOST_DEPLETE",
+        "RPSBLAST_CDD",
+        "ASSEMBLE",
+        "RRNA_DEPLETE_RIBODETECTOR",
+        "GATHER_CONSENSUS",
+    )
+    all_procs = xb25_procs + non_xb25_procs
+
+    rt_dir = tmp_path / "xb25_scope_probe"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    proc_defs = "\n".join(
+        f"process {pname} {{\n"
+        "    exec:\n"
+        f"    println 'CONT_OPTS:{pname}=' + (task.containerOptions ?: 'NONE')\n"
+        f"    println 'QUEUE:{pname}=' + task.queue\n"
+        "}"
+        for pname in all_procs
+    )
+    wf_calls = "\n".join(f"    {pname}()" for pname in all_procs)
+    probe_nf = rt_dir / "probe_xb25.nf"
+    probe_nf.write_text(
+        f"nextflow.enable.dsl = 2\n{proc_defs}\nworkflow {{\n{wf_calls}\n}}\n",
+        encoding="utf-8",
+    )
+    local_override = rt_dir / "local.config"
+    local_override.write_text(
+        (
+            "process.executor = 'local'\n"
+            "executor.cpus = 48\n"
+            "executor.memory = 256.GB\n"
+            "process.beforeScript = ''\n"
+            "process.scratch = null\n"
+            "process.resourceLimits = [ cpus: 48, memory: 256.GB, time: 48.h ]\n"
+            "singularity.enabled = false\n"
+        ),
+        encoding="utf-8",
+    )
+    nf_proc = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "-w",
+            str(rt_dir / "work"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_proc.returncode == 0, f"xb25 scoping probe failed:\n{nf_proc.stdout}\n{nf_proc.stderr}"
+    cont_opts: dict[str, str] = {}
+    queues: dict[str, str] = {}
+    for line in nf_proc.stdout.splitlines():
+        if line.startswith("CONT_OPTS:"):
+            k, v = line[len("CONT_OPTS:") :].split("=", 1)
+            cont_opts[k.strip()] = v.strip()
+        elif line.startswith("QUEUE:"):
+            k, v = line[len("QUEUE:") :].split("=", 1)
+            queues[k.strip()] = v.strip()
+
+    for pname in xb25_procs:
+        assert "-B /g/data/xb25:/g/data/xb25" in cont_opts.get(pname, ""), (
+            f"Expected xb25 bind on {pname}, got {cont_opts.get(pname)!r}"
+        )
+    for pname in non_xb25_procs:
+        assert cont_opts.get(pname) == "NONE", (
+            f"Expected no /g/data/xb25 bind on {pname}, got {cont_opts.get(pname)!r}"
+        )
+    assert queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalbw", queues
+    assert queues.get("HOST_DEPLETE") == "normalbw", queues
+
+    # Verify --gadi_queue_rrna normalsr CLI opt-in routes RRNA_DEPLETE_RIBODETECTOR to normalsr
+    nf_optin = subprocess.run(
+        [
+            "nextflow",
+            "-log",
+            str(rt_dir / "nf_optin.log"),
+            "-c",
+            str(REPO_ROOT / "nextflow.config"),
+            "-c",
+            str(local_override),
+            "run",
+            str(probe_nf),
+            "-profile",
+            "gadi",
+            "--gadi_queue_rrna",
+            "normalsr",
+            "-w",
+            str(rt_dir / "work_optin"),
+        ],
+        cwd=str(rt_dir),
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert nf_optin.returncode == 0, f"normalsr opt-in probe failed:\n{nf_optin.stdout}\n{nf_optin.stderr}"
+    optin_queues: dict[str, str] = {}
+    for line in nf_optin.stdout.splitlines():
+        if line.startswith("QUEUE:"):
+            k, v = line[len("QUEUE:") :].split("=", 1)
+            optin_queues[k.strip()] = v.strip()
+    assert optin_queues.get("RRNA_DEPLETE_RIBODETECTOR") == "normalsr", optin_queues
+    assert optin_queues.get("HOST_DEPLETE") == "normalbw", optin_queues
 
 
 def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Path) -> None:
-    """T2-FA2-06: Runtime Gadi clusterOptions emits one comma-joined -l ncpus=...,mem=...MB,jobfs=...,storage=... without -P."""
+    """T2-FA2-06: Runtime Gadi clusterOptions separates -l ncpus=...,mem=...MB,jobfs=... and -l storage=... without -P or bk56."""
     rt_dir = tmp_path / "cluster_opts_probe"
     rt_dir.mkdir(parents=True, exist_ok=True)
     probe_nf = rt_dir / "probe_cluster_opts.nf"
@@ -468,15 +712,16 @@ def test_t2_fa2_06_gadi_cluster_options_single_comma_joined_dash_l(tmp_path: Pat
     match = re.search(r"CLUSTER_OPTS=(.+)", proc.stdout)
     assert match is not None, f"Missing CLUSTER_OPTS in output:\n{proc.stdout}"
     opts = match.group(1).strip()
-    assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 1, f"Expected single -l in clusterOptions: {opts!r}"
+    assert len(re.findall(r"(?:^|\s)-l\b", opts)) == 2, f"Expected two -l flags in clusterOptions: {opts!r}"
     assert "-P" not in opts, f"Unexpected -P in clusterOptions: {opts!r}"
+    assert "bk56" not in opts, f"Dead bk56 in clusterOptions: {opts!r}"
     assert re.match(
-        r"^-l\s+ncpus=16,mem=131072MB,jobfs=20GB,storage=scratch/on47\+gdata/on47\+gdata/xb25\+scratch/bk56\+gdata/bk56$",
+        r"^-l\s+ncpus=16,mem=131072MB,jobfs=20GB\s+-l\s+storage=scratch/on47\+gdata/on47\+gdata/xb25$",
         opts,
     ), f"Unexpected clusterOptions format: {opts!r}"
     q_match = re.search(r"QUEUE_VAL=(.+)", proc.stdout)
     assert q_match is not None and q_match.group(1).strip() == "normalbw", (
-        f"Expected 192.GB DIAMOND attempt 1 to route to normalbw, got {q_match.group(1) if q_match else None!r}"
+        f"Expected 128.GB DIAMOND attempt 1 to route to normalbw, got {q_match.group(1) if q_match else None!r}"
     )
 
 
@@ -1115,3 +1360,186 @@ def test_t2_fa6_05_no_stale_placeholders_in_configs_or_manifests() -> None:
         text = path.read_text(encoding="utf-8")
         assert not re.search(r"<[A-Z_]{3,}>", text), f"Unresolved placeholder token in {path}"
         assert not re.search(r"\b(?:TODO|FIXME)\b", text), f"Stale TODO/FIXME token in {path}"
+
+
+def test_t2_fa1_06_rdna_tag_dynamic_kingdoms_gff_parser_and_loud_fail(tmp_path: Path) -> None:
+    """T2-FA1-06: RDNA_TAG dynamically parses barrnap 1.10.5 (bac/arc/fun) & 0.9 (bac/arc/euk/mito) kingdoms, maps Name=/product=/kdom_rRNA, and fails loudly on errors."""
+    import shutil
+
+    _core_src_on_sys_path()
+    from pathogen_disco.schemas import read_rdna_tags
+
+    rdna_mod = (REPO_ROOT / "modules" / "local" / "rdna_tag.nf").resolve()
+    contigs_fa = tmp_path / "sample.contigs.fa"
+    contigs_fa.write_text(
+        "\n".join(
+            [
+                ">c_bac_16s",
+                "A" * 1000,
+                ">c_arc_23s",
+                "C" * 1000,
+                ">c_arc_bare",
+                "G" * 500,
+                ">c_fun_18s",
+                "T" * 800,
+                ">c_fun_28s_prod",
+                "A" * 600,
+                ">c_fun_58s_prod",
+                "C" * 300,
+                ">c_fun_bare",
+                "G" * 400,
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _run_rdna_case(case_name: str, barrnap_script: str) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        mock_bin = case_dir / "mock_bin"
+        mock_bin.mkdir()
+        kdom_log = case_dir / "kingdoms.log"
+        bn = mock_bin / "barrnap"
+        bn.write_text(barrnap_script.replace("__KDOM_LOG__", str(kdom_log)), encoding="utf-8")
+        bn.chmod(0o755)
+        if shutil.which("gawk") is None:
+            gawk_shim = mock_bin / "gawk"
+            gawk_shim.write_text("#!/usr/bin/env bash\nexec awk \"$@\"\n", encoding="utf-8")
+            gawk_shim.chmod(0o755)
+
+        out_dir = case_dir / "out"
+        probe_nf = case_dir / "probe_rdna.nf"
+        probe_nf.write_text(
+            (
+                "nextflow.enable.dsl = 2\n"
+                f"include {{ RDNA_TAG }} from '{rdna_mod}'\n"
+                "workflow {\n"
+                f"    ch_in = Channel.of([[id: 'S1'], file('{contigs_fa}')])\n"
+                "    RDNA_TAG(ch_in, 'sha_test', [:])\n"
+                "}\n"
+            ),
+            encoding="utf-8",
+        )
+        local_cfg = case_dir / "local.config"
+        local_cfg.write_text(
+            (
+                f"params.outdir = '{out_dir}'\n"
+                "params.publish_mode = 'standard'\n"
+                "process.executor = 'local'\n"
+                "process.cpus = 1\n"
+                "process.memory = 1.GB\n"
+                "process.time = 5.m\n"
+                "process.errorStrategy = 'terminate'\n"
+                "docker.enabled = false\n"
+                "singularity.enabled = false\n"
+            ),
+            encoding="utf-8",
+        )
+        env = _base_env()
+        env["PATH"] = f"{mock_bin}:{env.get('PATH', '')}"
+        proc = subprocess.run(
+            [
+                "nextflow",
+                "-log",
+                str(case_dir / "nf.log"),
+                "-c",
+                str(local_cfg),
+                "run",
+                str(probe_nf),
+                "-w",
+                str(case_dir / "work"),
+            ],
+            cwd=str(case_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        return proc, kdom_log, out_dir / "evidence" / "S1.rdna_tags.tsv"
+
+    # Case A: barrnap 1.10.5 (`--kingdom STR   Kingdom: bac arc fun [bac]`), rejecting `euk`
+    barrnap_1105 = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: barrnap [options] <fasta>")
+    print("  --kingdom STR   Kingdom: bac arc fun [bac]")
+    sys.exit(0)
+if "--reject" in args:
+    sys.stderr.write("Unknown option: reject\\n")
+    sys.exit(2)
+kdom = args[args.index("--kingdom") + 1]
+with Path("__KDOM_LOG__").open("a", encoding="utf-8") as fh:
+    fh.write(kdom + "\\n")
+if kdom not in ("bac", "arc", "fun"):
+    sys.stderr.write(f"Invalid --kingdom '{kdom}'. Choose from: bac arc fun\\n")
+    sys.exit(1)
+print("##gff-version 3")
+if kdom == "bac":
+    print("c_bac_16s\\tbarrnap:1.10.5\\trRNA\\t1\\t800\\t1e-50\\t+\\t.\\tName=16S_rRNA;product=16S ribosomal RNA")
+elif kdom == "arc":
+    print("c_arc_23s\\tbarrnap:1.10.5\\trRNA\\t1\\t900\\t1e-60\\t+\\t.\\tName=23S_rRNA;product=23S ribosomal RNA")
+    print("c_arc_bare\\tbarrnap:1.10.5\\trRNA\\t1\\t250\\t1e-20\\t+\\t.\\tID=arc_hit_1")
+elif kdom == "fun":
+    print("c_fun_18s\\tbarrnap:1.10.5\\trRNA\\t1\\t720\\t1e-70\\t+\\t.\\tName=18S_rRNA;product=18S ribosomal RNA")
+    print("c_fun_28s_prod\\tbarrnap:1.10.5\\trRNA\\t1\\t480\\t1e-45\\t+\\t.\\tID=f1;product=28S ribosomal RNA (partial)")
+    print("c_fun_58s_prod\\tbarrnap:1.10.5\\trRNA\\t1\\t155\\t1e-18\\t+\\t.\\tName=rRNA;product=5.8S ribosomal RNA")
+    print("c_fun_bare\\tbarrnap:1.10.5\\trRNA\\t1\\t200\\t1e-15\\t+\\t.\\tID=fun_hit_1")
+"""
+    proc_a, klog_a, tsv_a = _run_rdna_case("barrnap_1105", barrnap_1105)
+    assert proc_a.returncode == 0, f"barrnap 1.10.5 RDNA_TAG failed:\n{proc_a.stdout}\n{proc_a.stderr}"
+    assert klog_a.read_text(encoding="utf-8").splitlines() == ["bac", "arc", "fun"]
+    df_a = read_rdna_tags(tsv_a)
+    by_cid = {str(r["contig_id"]): r for r in df_a.iter_rows(named=True)}
+    assert by_cid["c_bac_16s"]["marker_type"] == "16S_rRNA"
+    assert by_cid["c_arc_23s"]["marker_type"] == "23S_rRNA"
+    assert by_cid["c_arc_bare"]["marker_type"] == "arc_rRNA"
+    assert by_cid["c_fun_18s"]["marker_type"] == "18S_rRNA"
+    assert by_cid["c_fun_18s"]["contig_cov_frac"] == pytest.approx(0.90, abs=1e-4)
+    assert by_cid["c_fun_28s_prod"]["marker_type"] == "28S_rRNA"
+    assert by_cid["c_fun_58s_prod"]["marker_type"] == "5.8S_rRNA"
+    assert by_cid["c_fun_bare"]["marker_type"] == "fun_rRNA"
+
+    # Case B: classic barrnap 0.9 (`--kingdom [X]  Kingdom: arc bac euk mito (default 'bac')`), rejecting `fun`
+    barrnap_09 = """#!/usr/bin/env python3
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("  --kingdom [X]  Kingdom: arc bac euk mito (default 'bac')")
+    sys.exit(0)
+kdom = args[args.index("--kingdom") + 1]
+with Path("__KDOM_LOG__").open("a", encoding="utf-8") as fh:
+    fh.write(kdom + "\\n")
+if kdom not in ("bac", "arc", "euk", "mito"):
+    sys.stderr.write(f"Invalid --kingdom '{kdom}'\\n")
+    sys.exit(1)
+print("##gff-version 3")
+if kdom == "euk":
+    print("c_fun_18s\\tbarrnap:0.9\\trRNA\\t1\\t720\\t1e-70\\t+\\t.\\tName=18S_rRNA;product=18S ribosomal RNA")
+"""
+    proc_b, klog_b, tsv_b = _run_rdna_case("barrnap_09", barrnap_09)
+    assert proc_b.returncode == 0, f"barrnap 0.9 RDNA_TAG failed:\n{proc_b.stdout}\n{proc_b.stderr}"
+    assert klog_b.read_text(encoding="utf-8").splitlines() == ["bac", "arc", "euk", "mito"]
+    df_b = read_rdna_tags(tsv_b)
+    assert df_b.height == 1
+    assert df_b["marker_type"].to_list() == ["18S_rRNA"]
+
+    # Case C: non-zero barrnap failure propagates loudly (no silent header-only TSV)
+    barrnap_fail = """#!/usr/bin/env python3
+import sys
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("  --kingdom STR   Kingdom: bac arc fun [bac]")
+    sys.exit(0)
+sys.stderr.write("ERROR: simulated barrnap crash\\n")
+sys.exit(2)
+"""
+    proc_c, _klog_c, _tsv_c = _run_rdna_case("barrnap_fail", barrnap_fail)
+    assert proc_c.returncode != 0, "Broken barrnap invocation must fail loudly instead of emitting header-only TSV"

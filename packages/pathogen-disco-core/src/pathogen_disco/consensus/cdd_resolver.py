@@ -38,7 +38,7 @@ HOUSEKEEPING_TITLE_RE = re.compile(
 
 VIRAL_HALLMARK_CDD_RE = re.compile(
     r"(?:pfam00680|pf00680|cd01699|pfam00665|pf00665|pfam00336|pf00336|"
-    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705|"
+    r"pfam03175|pf03175|pfam00519|pf00519|pfam00705|pf00705|pfam06436|pf06436|pneumovirus_m2|"
     r"cd22649|cd21688|cd21732|"
     r"ps-ssrnav|corona_nucleoca|corona_s2|dicistroviridae_rdrp|rhv_like|flavi_e|"
     r"rdrp|rna_dep_rnapol|rna_dep_rnap|rna-dependent\s+rna\s+polymerase|"

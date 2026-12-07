@@ -136,6 +136,7 @@ _ACTIONABLE_KINGDOM_ORDER: tuple[tuple[KingdomGroup, str], ...] = (
 )
 
 _QUARANTINED_FEATURED_CAP: int = 200
+_ALWAYS_FEATURED_PER_TAXON_CAP: int = 25
 _HTML_MAX_TOTAL_CONTIGS: int = 620
 _HTML_ACTIONABLE_CALL_TIERS: frozenset[str] = frozenset(
     {
@@ -952,8 +953,8 @@ def _aggregate_calls_for_sample(calls: Sequence[TaxonSummaryCall]) -> list[Taxon
 
 
 def _is_tier1_alert(call: TaxonSummaryCall) -> bool:
-    return (
-        call.quarantine_status == QuarantineStatus.CLEAN and call.call_tier == "TRACE_ALERT_REVIEW"
+    return call.quarantine_status == QuarantineStatus.CLEAN and (
+        call.is_tier1_alert or call.call_tier == "TRACE_ALERT_REVIEW"
     )
 
 
@@ -1407,6 +1408,7 @@ def _select_featured_contigs(
     calls: Sequence[TaxonSummaryCall] = (),
     top_k: int = 5,
     max_non_actionable_contigs: int = 150,
+    always_featured_per_taxon_cap: int = _ALWAYS_FEATURED_PER_TAXON_CAP,
 ) -> list[ContigDecisionRecord]:
     if not contigs:
         return []
@@ -1417,18 +1419,32 @@ def _select_featured_contigs(
         gkey = ("TAXID", call.taxid) if call.taxid is not None else ("NAME", call.scientific_name)
         call_by_group[(gkey, call.quarantine_status)] = call
 
-    # 1. Always retain viruses, eukaryotic parasites, Tier-1 alerts, curated pathogens, and split daughters
+    # 1. Retain viruses, eukaryotic parasites, Tier-1 alerts, curated pathogens, and split daughters
+    #    capped at always_featured_per_taxon_cap (25) per (taxon, quarantine_status) ranked by reads/length
+    always_buckets: dict[
+        tuple[tuple[str, int | str], QuarantineStatus],
+        list[tuple[int, ContigDecisionRecord]],
+    ] = {}
     for idx, rec in enumerate(contigs):
         if _is_always_featured_contig(rec):
+            always_buckets.setdefault(
+                (_contig_taxon_group_key(rec), rec.quarantine_status), []
+            ).append((idx, rec))
+    for bucket in always_buckets.values():
+        bucket.sort(key=lambda item: _contig_rank_key(item[1]))
+        for idx, _ in bucket[:always_featured_per_taxon_cap]:
             selected_indices.add(idx)
 
-    # 2. Quarantined contigs: retain all if <= 200, else top_k per (taxon, quarantine_status)
+    # 2. Quarantined contigs: retain all if total quarantined <= 200, else top_k per (taxon, quarantine_status)
+    total_quarantined = sum(
+        1 for rec in contigs if rec.quarantine_status != QuarantineStatus.CLEAN
+    )
     quarantined_indexed = [
         (idx, rec)
         for idx, rec in enumerate(contigs)
-        if rec.quarantine_status != QuarantineStatus.CLEAN
+        if rec.quarantine_status != QuarantineStatus.CLEAN and not _is_always_featured_contig(rec)
     ]
-    if len(quarantined_indexed) <= _QUARANTINED_FEATURED_CAP:
+    if total_quarantined <= _QUARANTINED_FEATURED_CAP:
         selected_indices.update(idx for idx, _ in quarantined_indexed)
     else:
         q_buckets: dict[
@@ -1457,7 +1473,11 @@ def _select_featured_contigs(
     actionable_buckets: dict[tuple[str, int | str], list[tuple[int, ContigDecisionRecord]]] = {}
     non_actionable_buckets: dict[tuple[str, int | str], list[tuple[int, ContigDecisionRecord]]] = {}
     for idx, rec in enumerate(contigs):
-        if rec.quarantine_status != QuarantineStatus.CLEAN or idx in selected_indices:
+        if (
+            rec.quarantine_status != QuarantineStatus.CLEAN
+            or idx in selected_indices
+            or _is_always_featured_contig(rec)
+        ):
             continue
         tkey = _contig_taxon_group_key(rec)
         if not large_assembly:
@@ -1555,6 +1575,7 @@ def _select_html_featured_contigs(
     top_k_actionable: int = 5,
     top_k_background: int = 2,
     max_total_contigs: int = _HTML_MAX_TOTAL_CONTIGS,
+    always_featured_per_taxon_cap: int = _ALWAYS_FEATURED_PER_TAXON_CAP,
 ) -> list[ContigDecisionRecord]:
     """Select contigs for single-sample HTML drill-down within Track D's <250 KB budget."""
     if not contigs:
@@ -1567,9 +1588,20 @@ def _select_html_featured_contigs(
 
     selected_indices: set[int] = set()
 
-    # 1. Always retain 100% of viruses, eukaryotic parasites, Tier-1 alerts, curated pathogens, and split daughters
+    # 1. Retain viruses, eukaryotic parasites, Tier-1 alerts, curated pathogens, and split daughters
+    #    capped at always_featured_per_taxon_cap (25) per (taxon, quarantine_status) ranked by reads/length
+    always_buckets: dict[
+        tuple[tuple[str, int | str], QuarantineStatus],
+        list[tuple[int, ContigDecisionRecord]],
+    ] = {}
     for idx, rec in enumerate(contigs):
         if _is_always_featured_contig(rec):
+            always_buckets.setdefault(
+                (_contig_taxon_group_key(rec), rec.quarantine_status), []
+            ).append((idx, rec))
+    for bucket in always_buckets.values():
+        bucket.sort(key=lambda item: _contig_rank_key(item[1]))
+        for idx, _ in bucket[:always_featured_per_taxon_cap]:
             selected_indices.add(idx)
 
     # 2. Partition remaining contigs into actionable non-viral (top-5) vs background/quarantined (top-2)
@@ -1582,7 +1614,7 @@ def _select_html_featured_contigs(
         list[tuple[int, ContigDecisionRecord]],
     ] = {}
     for idx, rec in enumerate(contigs):
-        if idx in selected_indices:
+        if idx in selected_indices or _is_always_featured_contig(rec):
             continue
         bkey = (_contig_taxon_group_key(rec), rec.quarantine_status)
         matched_call = call_by_group.get(bkey)
