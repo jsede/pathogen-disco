@@ -12,6 +12,7 @@ ROLES=(qc assemble kmer rrna align core)
 CACHE_DIR="${NXF_SINGULARITY_CACHEDIR:-/scratch/on47/${USER_NAME}/nxf_singularity_cache}"
 REGISTRY="${PD_CONTAINER_REGISTRY:-ghcr.io/jsede}"
 TAG="${PD_CONTAINER_TAG:-2.0.0}"
+CORE_TAG="${PD_CORE_CONTAINER_TAG:-2.0.1}"
 SINGULARITY_MODULE="${PD_SINGULARITY_MODULE:-singularity}"
 ALLOW_HOME="${PD_ALLOW_HOME_CACHE:-false}"
 FORCE="false"
@@ -31,7 +32,8 @@ Options:
   --cache-dir <dir>    Target Singularity .sif/.img cache directory
                        (default: \$NXF_SINGULARITY_CACHEDIR or /scratch/on47/\$USER/nxf_singularity_cache)
   --registry <reg>     Container registry prefix (default: ${REGISTRY})
-  --tag <tag>          Container image tag (default: ${TAG})
+  --tag <tag>          Bio-container image tag for qc/assemble/kmer/rrna/align (default: ${TAG})
+  --core-tag <tag>     Core container image tag for core (default: ${CORE_TAG})
   --force              Re-pull and overwrite existing non-empty .sif files
   --dry-run            Print planned directories, env vars, pulls, and symlinks without modifying files
   --clean-tmp          Remove temporary Singularity OCI cache/tmp subdirs after pulling
@@ -70,6 +72,11 @@ while [[ $# -gt 0 ]]; do
       TAG="$2"
       shift 2
       ;;
+    --core-tag)
+      require_arg "$1" "$#"
+      CORE_TAG="$2"
+      shift 2
+      ;;
     --force)
       FORCE="true"
       shift
@@ -101,6 +108,7 @@ CACHE_DIR="${CACHE_DIR%/}"
 [[ -n "${CACHE_DIR}" ]] || die "CACHE_DIR must not be empty."
 [[ -n "${REGISTRY}" ]] || die "REGISTRY must not be empty."
 [[ -n "${TAG}" ]] || die "TAG must not be empty."
+[[ -n "${CORE_TAG}" ]] || die "CORE_TAG must not be empty."
 
 if [[ -n "${PD_SINGULARITY_TMP_ROOT:-}" ]]; then
   TMP_ROOT="${PD_SINGULARITY_TMP_ROOT%/}"
@@ -177,7 +185,8 @@ compute_sha256() {
 
 echo "=== pathogen-disco Gadi Singularity Container Provisioner ==="
 echo "Registry:                ${REGISTRY}"
-echo "Tag:                     ${TAG}"
+echo "Tag (bio-containers):    ${TAG}"
+echo "Core tag:                ${CORE_TAG}"
 echo "NXF_SINGULARITY_CACHEDIR:${NXF_SINGULARITY_CACHEDIR}"
 echo "SINGULARITY_CACHEDIR:    ${SINGULARITY_CACHEDIR}"
 echo "SINGULARITY_TMPDIR:      ${SINGULARITY_TMPDIR}"
@@ -195,8 +204,6 @@ fi
 
 dashed_registry="${REGISTRY//\//-}"
 dashed_registry="${dashed_registry//:/-}"
-dashed_tag="${TAG//\//-}"
-dashed_tag="${dashed_tag//:/-}"
 
 sha_tmp=""
 if [[ "${DRY_RUN}" != "true" ]]; then
@@ -205,9 +212,16 @@ if [[ "${DRY_RUN}" != "true" ]]; then
 fi
 
 for role in "${ROLES[@]}"; do
-  image_uri="docker://${REGISTRY}/pathogen-disco-${role}:${TAG}"
-  sif_name="${dashed_registry}-pathogen-disco-${role}-${dashed_tag}.sif"
-  img_name="${dashed_registry}-pathogen-disco-${role}-${dashed_tag}.img"
+  role_tag="${TAG}"
+  if [[ "${role}" == "core" ]]; then
+    role_tag="${CORE_TAG}"
+  fi
+  role_dashed_tag="${role_tag//\//-}"
+  role_dashed_tag="${role_dashed_tag//:/-}"
+
+  image_uri="docker://${REGISTRY}/pathogen-disco-${role}:${role_tag}"
+  sif_name="${dashed_registry}-pathogen-disco-${role}-${role_dashed_tag}.sif"
+  img_name="${dashed_registry}-pathogen-disco-${role}-${role_dashed_tag}.img"
   role_sif_name="${role}.sif"
   named_sif_name="pathogen-disco-${role}.sif"
 

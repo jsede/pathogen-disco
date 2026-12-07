@@ -94,7 +94,8 @@ def test_t1_fa5_04_gadi_pull_sif_naming_passes_preflight_check_containers(tmp_pa
     assert proc.returncode == 0, f"gadi_pull_containers.sh failed:\n{proc.stdout}\n{proc.stderr}"
 
     for role in EXPECTED_CONTAINER_ROLES:
-        nxf_sif = sandbox.cache_dir / f"ghcr.io-jsede-pathogen-disco-{role}-2.0.0.sif"
+        role_tag = "2.0.1" if role == "core" else "2.0.0"
+        nxf_sif = sandbox.cache_dir / f"ghcr.io-jsede-pathogen-disco-{role}-{role_tag}.sif"
         assert nxf_sif.exists() and nxf_sif.stat().st_size > 0, (
             f"Missing Nextflow-named .sif file: {nxf_sif}"
         )
@@ -155,7 +156,8 @@ def test_t1_fa5_05_gadi_pull_skips_or_idempotent_on_existing_sifs(tmp_path: Path
     )
     assert second.returncode == 0, f"Second idempotent run failed:\n{second.stdout}\n{second.stderr}"
     for role in EXPECTED_CONTAINER_ROLES:
-        nxf_sif = sandbox.cache_dir / f"ghcr.io-jsede-pathogen-disco-{role}-2.0.0.sif"
+        role_tag = "2.0.1" if role == "core" else "2.0.0"
+        nxf_sif = sandbox.cache_dir / f"ghcr.io-jsede-pathogen-disco-{role}-{role_tag}.sif"
         assert nxf_sif.exists() and nxf_sif.stat().st_size > 0
 
 

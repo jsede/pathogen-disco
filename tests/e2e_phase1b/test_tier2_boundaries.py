@@ -1227,7 +1227,7 @@ def test_t2_fa5_04_gadi_pull_rejects_or_handles_corrupt_zero_byte_sif(tmp_path: 
 
 
 def test_t2_fa5_05_gadi_pull_uses_docker_uri_scheme(tmp_path: Path) -> None:
-    """T2-FA5-05: Every singularity pull uses `docker://ghcr.io/jsede/pathogen-disco-<role>:2.0.0`."""
+    """T2-FA5-05: Singularity pull uses split tags (bio :2.0.0, core :2.0.1) and honors --core-tag override in --dry-run."""
     assert GADI_PULL_SCRIPT.exists(), f"Missing {GADI_PULL_SCRIPT}"
     sandbox = mock_singularity_env(tmp_path)
     proc = subprocess.run(
@@ -1242,9 +1242,51 @@ def test_t2_fa5_05_gadi_pull_uses_docker_uri_scheme(tmp_path: Path) -> None:
     assert proc.returncode == 0
     log_text = sandbox.log_file.read_text(encoding="utf-8")
     for role in EXPECTED_CONTAINER_ROLES:
-        assert f"docker://ghcr.io/jsede/pathogen-disco-{role}:2.0.0" in log_text, (
-            f"Missing docker:// URI for role '{role}' in singularity calls:\n{log_text}"
+        expected_tag = "2.0.1" if role == "core" else "2.0.0"
+        assert f"docker://ghcr.io/jsede/pathogen-disco-{role}:{expected_tag}" in log_text, (
+            f"Missing docker:// URI for role '{role}' (tag {expected_tag}) in singularity calls:\n{log_text}"
         )
+
+    fresh_dry_cache = tmp_path / "fresh_dry_cache"
+    dry_default = subprocess.run(
+        ["bash", str(GADI_PULL_SCRIPT), "--dry-run", "--cache-dir", str(fresh_dry_cache)],
+        cwd=str(tmp_path),
+        env=sandbox.env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert dry_default.returncode == 0, f"--dry-run failed:\n{dry_default.stdout}\n{dry_default.stderr}"
+    assert "Tag (bio-containers):    2.0.0" in dry_default.stdout
+    assert "Core tag:                2.0.1" in dry_default.stdout
+    assert "docker://ghcr.io/jsede/pathogen-disco-core:2.0.1" in dry_default.stdout
+    assert "ghcr.io-jsede-pathogen-disco-core-2.0.1.sif" in dry_default.stdout
+    assert "ghcr.io-jsede-pathogen-disco-core-2.0.1.img" in dry_default.stdout
+
+    dry_override = subprocess.run(
+        [
+            "bash",
+            str(GADI_PULL_SCRIPT),
+            "--dry-run",
+            "--core-tag",
+            "2.0.2",
+            "--cache-dir",
+            str(fresh_dry_cache),
+        ],
+        cwd=str(tmp_path),
+        env=sandbox.env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert dry_override.returncode == 0, f"--dry-run --core-tag failed:\n{dry_override.stdout}\n{dry_override.stderr}"
+    assert "Core tag:                2.0.2" in dry_override.stdout
+    assert "docker://ghcr.io/jsede/pathogen-disco-core:2.0.2" in dry_override.stdout
+    assert "ghcr.io-jsede-pathogen-disco-core-2.0.2.sif" in dry_override.stdout
+    assert "ghcr.io-jsede-pathogen-disco-core-2.0.2.img" in dry_override.stdout
+    assert "docker://ghcr.io/jsede/pathogen-disco-qc:2.0.0" in dry_override.stdout
 
 
 # ======================================================================

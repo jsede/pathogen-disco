@@ -2,7 +2,7 @@
 
 **Cross-kingdom metagenomic (`dna`) and metatranscriptomic (`rna`) pathogen discovery pipeline in Nextflow DSL2 + Python, built for clinical diagnostics and wildlife surveillance on NCI Gadi (PBS Pro + Singularity).**
 
-> **Status:** `v2.0.0` (active development / pre-release). Core Python decision engine, Nextflow DSL2 pipeline, modular containers, and compact HTML reporting are in place and smoke-tested; full Round 2 NCI Gadi validation and benchmarking are ongoing.
+> **Status:** `v2.0.1` (Round 4 live NCI Gadi validated). Core Python decision engine (`core:2.0.1`), Nextflow DSL2 pipeline, modular bio-containers (`:2.0.0`), and compact offline HTML reporting have passed Round 4 live clinical paired DNA/RNA + wildlife RNA validation on NCI Gadi.
 
 ---
 
@@ -57,10 +57,10 @@ flowchart TD
 Pull the 6 modular `linux/amd64` containers into `/scratch/on47/$USER/nxf_singularity_cache` cleanly off `$HOME`:
 
 ```bash
-./scripts/gadi_pull_containers.sh --tag 2.0.0 --clean-tmp
+./scripts/gadi_pull_containers.sh --tag 2.0.0 --core-tag 2.0.1 --clean-tmp
 ```
 
-When refreshing updated images with an existing tag, add `--force` (or remove the updated `.sif` first, such as `ghcr.io-jsede-pathogen-disco-core-2.0.0.sif`).
+When refreshing updated images with an existing tag, add `--force` (or remove the updated `.sif` first, such as `ghcr.io-jsede-pathogen-disco-core-2.0.1.sif`).
 
 #### Prepare a Samplesheet CSV
 Include metadata columns matching `tests/fixtures/stub/samplesheets/wildlife_rna.csv`:
@@ -102,7 +102,7 @@ nextflow run main.nf -profile gadi \
   --publish_mode standard
 ```
 
-> Add `--strict_clinical_ntc false` (Nextflow boolean toggle) only when testing a clinical sample without an NTC (`BATCH_CONTROLS_INCOMPLETE` will still prevent high-confidence auto-calls).
+> Add `--strict_clinical_ntc false` (Nextflow boolean toggle) only when testing a clinical sample without an NTC (`BATCH_CONTROLS_INCOMPLETE` will still prevent high-confidence auto-calls). For time-sensitive RNA runs, pass `--gadi_queue_rrna normalsr` to route `RRNA_DEPLETE_RIBODETECTOR` to Sapphire Rapids nodes (faster walltime at higher SU cost vs. default `normalbw`).
 
 ### 2. Local Development & Verification
 
@@ -194,8 +194,9 @@ uv --project packages/pathogen-disco-core run pathogen-disco query-hits \
 | `shadow-audit` | Compare v1.3.1 legacy results against v2.0 `sample_report.json` calls |
 
 ### Modular `linux/amd64` Containers
-Built via `.github/workflows/containers.yml` under `ghcr.io/jsede/pathogen-disco-<role>:2.0.0`:
-- `qc`, `assemble`, `kmer`, `rrna`, `align`, `core`
+Built via `.github/workflows/containers.yml` under `ghcr.io/jsede/pathogen-disco-<role>`:
+- Bio-containers (`:2.0.0`, `params.container_tag`): `qc`, `assemble`, `kmer`, `rrna`, `align`
+- Core Python/CLI container (`:2.0.1`, `params.core_container_tag`): `core`
 
 ### Pre-Configured NCI Gadi Host Libraries (`db_manifest.yaml`)
 All 11 host Bowtie2 prefixes under `/g/data/on47/backup-db/bowtie2/<Host>/<Host>` are registered in `db_manifest.yaml`:
@@ -232,6 +233,6 @@ All 11 host Bowtie2 prefixes under `/g/data/on47/backup-db/bowtie2/<Host>/<Host>
 - [x] Core Python package (`pathogen-disco-core`), Pydantic v2 schemas, weighted TaxID-DAG LCA & contamination guards
 - [x] Nextflow DSL2 pipeline (clinical|wildlife × RNA|DNA), adaptive LPT scatter-gather, modular GHCR Dockerfiles, NCI Gadi `normalbw`/`$PBS_JOBFS` profile
 - [x] Interactive offline HTML sample & batch cohort dashboards + Parquet `query-hits` CLI
-- [ ] Round 2 end-to-end validation on NCI Gadi (`clinical` & `wildlife` RNA/DNA runs)
+- [x] Round 4 live end-to-end validation on NCI Gadi (clinical paired DNA/RNA cohort, controls & wildlife RNA runs)
 - [ ] Fungal/parasite RefSeq curation & vertebrate vs. bacteriophage/dietary viral host-range tagging
-- [ ] Published benchmark suite and tagged `v2.0.0` release
+- [ ] Published benchmark suite and `v2.0.1`+ release notes
